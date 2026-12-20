@@ -4,6 +4,8 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 static inline bool htp_same_tensor_data(const ggml_tensor * a, const ggml_tensor * b) {
@@ -131,7 +133,7 @@ static bool fuse_allreduce_add(const ggml_hexagon_session * sess, htp_opnode & p
 static bool fuse_conv2d_add(htp_opnode & prev, const htp_opnode & cur) {
     if (prev.opcode != HTP_OP_CONV_2D || prev.inputs.size() != 3) return false;
     auto * params = prev.kparams<htp_conv2d_kernel_params>();
-    if (!(params->flags & HTP_CONV2D_BIAS)) return false;
+    if (!(params->flags & HTP_CONV2D_BIAS) || (params->flags & HTP_CONV2D_W8A8)) return false;
 
     const ggml_tensor * residual = nullptr;
     if (!htp_match_consumer(prev, cur, true, &residual)) return false;
@@ -208,6 +210,21 @@ static bool fuse_rms_norm_scale(const ggml_hexagon_session * sess, htp_opnode & 
     return true;
 }
 
+// Fold an in-place power-of-two rescale into the SwiGLU epilogue (Z-Image).
+static bool fuse_mul_mat_ex_scale(htp_opnode & prev, const htp_opnode & cur) {
+    if (prev.opcode != HTP_OP_MUL_MAT_EX || ggml_get_op_params_i32(prev.node, 4) != GGML_MUL_MAT_EX_SWIGLU ||
+        prev.dst() != prev.node || cur.src0() != prev.node || !htp_tensor_is_fuseable(prev.node) ||
+        cur.dst()->data != prev.dst()->data || !ggml_are_same_layout(cur.dst(), prev.dst())) return false;
+    int exponent;
+    const float s = ggml_get_op_params_f32(cur.node, 0);
+    if (ggml_get_op_params_f32(cur.node, 1) != 0.0f || std::frexp(s, &exponent) != 0.5f ||
+        s > 1.0f || s < 1.0f / 1024.0f) return false;
+    memcpy(&prev.params[8], &s, sizeof(s));
+    prev.outputs[0] = cur.dst();
+    prev.fused.push_back(cur.node);
+    return true;
+}
+
 static bool fuse_mul_mat_scale(htp_opnode & prev, const htp_opnode & cur) {
     if ((prev.opcode != HTP_OP_MUL_MAT && prev.opcode != HTP_OP_MUL_MAT_SEGMENTED) ||
         prev.inputs[0]->type != GGML_TYPE_F8_E4M3 ||
@@ -219,7 +236,7 @@ static bool fuse_mul_mat_scale(htp_opnode & prev, const htp_opnode & cur) {
     if (!htp_match_consumer(prev, cur, tensor_scale, &scale)) return false;
 
     auto * kp = prev.kparams<htp_mm_kernel_params>();
-    if (kp->kernel_type != HTP_MM_KERNEL_HMX_2D) return false;
+    if (kp->kernel_type != HTP_MM_KERNEL_HMX_2D && kp->kernel_type != HTP_MM_KERNEL_HMX_W8A8_2D) return false;
     if (tensor_scale) {
         if ((kp->scale_flags & HTP_MM_SCALE_TENSOR) || !scale || scale->type != GGML_TYPE_F32 ||
             (!ggml_is_scalar(scale) &&
@@ -255,6 +272,10 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     const ggml_tensor * dst  = cur.node;
     if (!ggml_are_same_shape(prev.node, dst)) return false;
 
+    // A narrow LoRA up-projection plus a full residual spans many more DMA tiles when fused.
+    if (src0->ne[0] < 512 && src2->ne[1] > 1 && !getenv("NM_MM_ADD_SMALL_K")) return false;
+    if (prev.kparams<htp_mm_kernel_params>()->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D &&
+        htp_tensor_maps_extended(src2)) return false;
     const bool prev_collapsed = htp_matmul_can_collapse(src0, src1, prev.node);
     const bool cur_collapsed  = htp_matmul_add_can_collapse(src0, src1, src2, dst);
     if (prev_collapsed != cur_collapsed) {
@@ -306,6 +327,8 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
     auto * orig_kparams = prev.kparams<htp_mm_kernel_params>();
     const auto * cur_kparams = cur.kparams<htp_mm_kernel_params>();
 
+    if (orig_kparams->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D ||
+        cur_kparams->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D) return false;
     if (w0->type == GGML_TYPE_F8_E4M3 || x_in != x_orig || w_in->type != w0->type || w_in->ne[0] != w0->ne[0] ||
         w0->ne[2] != 1 || w0->ne[3] != 1 || w_in->ne[2] != 1 || w_in->ne[3] != 1 ||
         htp_tensor_is_tiled(w_in) != htp_tensor_is_tiled(w0) ||
@@ -666,7 +689,7 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
              op == GGML_OP_UNARY    || op == GGML_OP_ADD   || op == GGML_OP_SUB    ||
              op == GGML_OP_MUL      || op == GGML_OP_DIV   || op == GGML_OP_MUL_MAT_ID ||
              op == GGML_OP_CONV_2D_BIAS || op == GGML_OP_CONV_2D_UPSCALE || op == GGML_OP_CONV_3D_CAUSAL ||
-             op == GGML_OP_SSM_CONV || op == GGML_OP_MUL_MAT_SEGMENTED ||
+             op == GGML_OP_SSM_CONV || op == GGML_OP_MUL_MAT_SEGMENTED || op == GGML_OP_MUL_MAT_EX ||
              (op == GGML_OP_MUL_MAT && !htp_is_hadamard(graph->nodes[i]))) &&
             ggml_node_has_n_uses(graph, i, 1)) {
             extra->flags |= HTP_TENSOR_FUSEABLE;
@@ -693,7 +716,7 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
         case HTP_OP_DIV:
             return htp_fusion_enabled(HTP_FUSE_BINARY_NX) && fuse_binary_nx(sess, prev, cur);
         case HTP_OP_SCALE:
-            return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_SCALE) && fuse_mul_mat_scale(prev, cur)) ||
+            return (htp_fusion_enabled(HTP_FUSE_MUL_MAT_SCALE) && (fuse_mul_mat_ex_scale(prev, cur) || fuse_mul_mat_scale(prev, cur))) ||
                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_SCALE) && fuse_rms_norm_scale(sess, prev, cur));
         case HTP_OP_UNARY_SILU:
             return htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU) && fuse_ssm_conv_silu(sess, prev, cur);

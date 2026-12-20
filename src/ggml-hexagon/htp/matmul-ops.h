@@ -55,6 +55,8 @@ enum htp_mm_kernel_type {
     // HVX quantized paths
     HTP_MM_KERNEL_HVX_QUANT_ROW,      // standard row-wise parallel quantization
     HTP_MM_KERNEL_HVX_QUANT_BLOCK,    // parallel block-wise quantization
+
+    HTP_MM_KERNEL_HMX_W8A8_2D,
 };
 
 enum htp_mm_scale_flags {
@@ -772,6 +774,350 @@ static inline bool htp_mm_hmx_solve_2d_params(
         *vtcm_size_out = best_vtcm_size;
         *act_threads_out = best_act_threads;
         return true;
+    }
+    return false;
+}
+
+// --- nightmare (dit/115): W8A8 INT8 HMX 2D matmul, shared by the host (chunk solver) and the DSP (layout) ---
+//
+// Activations are quantized per row to u8 with a scale per row and per 2048-wide K group, the weight's tiles are
+// requantized in VTCM to s8 per output column and K group, and the HMX accumulates in int32 (the bias register
+// carries the zero-point correction); the output is rescaled to f32 on HVX. Kernels: hmx-mm-w8a8-kernels.h (from
+// upstream llama.cpp, MIT). The kparams blob is full (128 B), so the W8A8 flags ride in `n_prefetch`, which no HMX
+// kernel reads.
+#define HTP_MM_W8A8_FLAG_FWHT  1u   // online block-32 FWHT rotation along K (upstream's default for Q8_0 and F8_E4M3)
+#define HTP_MM_W8A8_KGROUP     2048u
+#define HTP_MM_W8A8_ACT_ROWS   4u   // rows one HVX thread quantizes per step
+
+// nightmare (dit/166): an fp8 weight's INT8 tiles are kept. The op that first needs them makes them as before and writes them over the
+// fp8 tiles, byte for byte the same room; the bias banks and column scales of a column tile go behind the tensor, in column order. The
+// later ops only fetch. The host decides (op_params below) and knows which columns are kept.
+#define HTP_MM_W8A8_KEEP_MODE   12u  // op_params: 0 as before, 1 make and store, 2 fetch
+#define HTP_MM_W8A8_KEEP_TAIL   13u  // ... where the banks of src0's first column tile are, from its data, in 128 B; 14 the gate's
+#define HTP_MM_W8A8_KEEP_STORE  1
+#define HTP_MM_W8A8_KEEP_FETCH  2
+#define HTP_MM_W8A8_KEEP_BANKS  512u // a column tile and K group: bias banks
+#define HTP_MM_W8A8_KEEP_SCALES 128u // ... and 32 scales, without the weight's own scale
+
+static inline uint32_t htp_mm_w8a8_keep_tail_bytes(uint32_t k) {  // a column tile
+    return (k + HTP_MM_W8A8_KGROUP - 1) / HTP_MM_W8A8_KGROUP * (HTP_MM_W8A8_KEEP_BANKS + HTP_MM_W8A8_KEEP_SCALES);
+}
+
+static inline bool htp_mm_w8a8_weight_type(int wtype) {
+    return wtype == HTP_TYPE_Q4_0 || wtype == HTP_TYPE_Q8_0 || wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_MXFP4;  // dit/139
+}
+
+struct htp_mm_w8a8_layout {
+    size_t off_act;           // mc_pad x k u8 activation tiles (64 rows x 32 k a tile)
+    size_t off_act_scales;    // n_groups x mc_pad f32
+    size_t off_wscale;        // per-column weight scale (n_pad f32)
+    size_t off_raw[2];        // DMA'd weight tiles, our repacked layout
+    size_t off_wt[2];         // s8 weight.b tiles + bias banks + column scales
+    size_t off_out[2];        // n_groups x mc_pad x nc_pad x 16-bit, two planes
+    size_t off_act_f32;       // per-thread f32 rows for the activation quantizer (overlaps the weight area)
+    size_t act_f32_per_thread;
+    size_t wt_bias_offset;
+    size_t wt_scales_offset;
+    size_t total;
+};
+
+static inline void htp_mm_w8a8_layout_build(struct htp_mm_w8a8_layout * L, uint32_t k, uint32_t mc, uint32_t nc, uint32_t n_total,
+                                            uint32_t aligned_tile_size, bool pipeline, uint32_t n_threads) {
+    const size_t T        = HTP_MM_HMX_TILE_SIZE;
+    const size_t n_groups = (k + HTP_MM_W8A8_KGROUP - 1) / HTP_MM_W8A8_KGROUP;
+    const size_t mc_pad   = hex_align_up(mc, 64);
+    const size_t nc_pad   = hex_align_up(nc, 32);
+    const size_t n_k_tiles = k / 32;
+    const size_t slots    = pipeline ? 2 : 1;
+
+    const size_t act_bytes    = hex_align_up(mc_pad * k, T);
+    const size_t ascale_bytes = hex_align_up(n_groups * mc_pad * sizeof(float), T);
+    const size_t wscale_bytes = hex_align_up((size_t) hex_align_up(n_total, 32) * sizeof(float), T);
+    const size_t raw_bytes    = hex_align_up((nc_pad / 32) * n_k_tiles * aligned_tile_size, T);
+    const size_t w_tiles      = hex_align_up(nc_pad * k, 256);
+    const size_t w_bias       = hex_align_up((nc_pad / 32) * n_groups * 512, 256);
+    const size_t w_scales     = hex_align_up(nc_pad * n_groups * sizeof(float), 256);
+    const size_t wt_bytes     = hex_align_up(w_tiles + w_bias + w_scales, T);
+    const size_t out_bytes    = hex_align_up(n_groups * mc_pad * nc_pad * sizeof(uint16_t), T);
+
+    size_t off = 0;
+    L->off_act        = off; off += act_bytes;
+    L->off_act_scales = off; off += ascale_bytes;
+    L->off_wscale     = off; off += wscale_bytes;
+    const size_t group_b = off;
+    for (size_t s = 0; s < 2; s++) {
+        L->off_raw[s] = 0; L->off_wt[s] = 0; L->off_out[s] = 0;
+    }
+    for (size_t s = 0; s < slots; s++) { L->off_raw[s] = off; off += raw_bytes; }
+    for (size_t s = 0; s < slots; s++) { L->off_wt[s]  = off; off += wt_bytes;  }
+    for (size_t s = 0; s < slots; s++) { L->off_out[s] = off; off += out_bytes; }
+
+    L->act_f32_per_thread = hex_align_up((size_t) HTP_MM_W8A8_ACT_ROWS * k * sizeof(float), 128);
+    L->off_act_f32        = group_b;
+    const size_t act_f32_end = group_b + L->act_f32_per_thread * (n_threads ? n_threads : 1);
+
+    L->wt_bias_offset   = w_tiles;
+    L->wt_scales_offset = w_tiles + w_bias;
+    L->total            = off > act_f32_end ? off : act_f32_end;
+}
+
+// Chunk sizes for a W8A8 2D matmul: as few M chunks as fit (every M chunk requantizes the whole weight), then the
+// widest N chunk. Pipelined (double buffers, HMX overlapping HVX) unless single buffers fit at least twice the rows.
+static inline bool htp_mm_w8a8_solve_one(uint32_t k, uint32_t m, uint32_t n, uint32_t aligned_tile_size, uint32_t n_threads,
+                                         size_t vtcm_budget, bool pipeline, uint32_t * mc_out, uint32_t * nc_out,
+                                         size_t * total_out) {
+    const uint32_t m_pad   = hex_align_up(m, 64);
+    uint32_t       prev_mc = 0;
+    for (uint32_t parts = 1; parts <= m_pad / 64; parts++) {
+        const uint32_t mc = hex_align_up((m + parts - 1) / parts, 64);
+        if (mc == prev_mc) {
+            continue;  // same chunk as the previous count
+        }
+        prev_mc = mc;
+        // a wide N chunk keeps the per-chunk overhead down; for a long K, rows matter more than columns
+        const uint32_t nc_want = (k >= 8192) ? 64 : 256;
+        const uint32_t nc_min  = (mc <= 64) ? 32 : (n < nc_want ? n : nc_want);
+        for (uint32_t nc = (n < 2048 ? n : 2048); nc >= nc_min; nc -= 32) {
+            struct htp_mm_w8a8_layout L;
+            htp_mm_w8a8_layout_build(&L, k, mc, nc, n, aligned_tile_size, pipeline, n_threads);
+            if (L.total <= vtcm_budget) {
+                *mc_out    = mc;
+                *nc_out    = nc;
+                *total_out = L.total;
+                return true;
+            }
+            if (nc == 32) {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool htp_mm_w8a8_solve(uint32_t k, uint32_t m, uint32_t n, uint32_t aligned_tile_size, uint32_t n_threads,
+                                     size_t vtcm_budget, uint32_t * mc_out, uint32_t * nc_out, bool * pipeline_out,
+                                     size_t * total_out) {
+    if (k == 0 || m == 0 || n == 0 || (k % 64) != 0 || (n % 32) != 0) {
+        return false;
+    }
+    uint32_t mc1 = 0, nc1 = 0, mc0 = 0, nc0 = 0;
+    size_t   t1 = 0, t0 = 0;
+    const bool ok1 = htp_mm_w8a8_solve_one(k, m, n, aligned_tile_size, n_threads, vtcm_budget, true, &mc1, &nc1, &t1);
+    const bool ok0 = htp_mm_w8a8_solve_one(k, m, n, aligned_tile_size, n_threads, vtcm_budget, false, &mc0, &nc0, &t0);
+    if (ok1 && (!ok0 || mc0 < 2 * mc1)) {
+        *mc_out = mc1; *nc_out = nc1; *pipeline_out = true; *total_out = t1;
+        return true;
+    }
+    if (ok0) {
+        *mc_out = mc0; *nc_out = nc0; *pipeline_out = false; *total_out = t0;
+        return true;
+    }
+    return false;
+}
+
+// --- nightmare (dit/120): MUL_MAT_EX, a flat 2D matmul with its runtime LoRAs in the same HMX accumulator ---
+//
+// For one batch of M rows: the activation tiles are made once, each LoRA's (x * down^T) is multiplied from those same
+// tiles into the z tiles, and every output tile accumulates the base product over K and then z * up^T over the ranks
+// before its single conversion to fp16. The ranks of all LoRAs (each padded to 32) sit side by side in z and in the up
+// tiles. Always pipelined (two weight, up and output buffers).
+#define HTP_MM_EX_MAX_LORA 3
+
+struct htp_mm_ex_vtcm_layout {
+    size_t off_scales;       // fp16 scale blocks: [0] = 1.0, [1 + i] = LoRA i's scale
+    size_t off_act;          // mc x k activation tiles
+    size_t off_z;            // mc x r_tot rank tiles
+    size_t off_weight[2];    // raw weight tiles from DDR
+    size_t off_scratch[2];   // fp16 weight tiles
+    size_t off_up[2];        // fp16 up tiles
+    size_t off_dst[2];       // fp16 output tiles
+    size_t off_col_scales[2];  // fp8: HMX scale blocks, one an output tile column (a per-channel weight scale)
+    size_t off_act_f32;      // activation DMA scratch, over the buffers above
+    size_t off_down;         // fp16 down tiles, over the same buffers (used between the activation and the weights)
+    size_t act_f32_bytes;
+    size_t down_bytes;
+    size_t total_bytes;
+};
+
+static inline void htp_mm_ex_layout_build(struct htp_mm_ex_vtcm_layout * L, int wtype, uint32_t k, uint32_t r_tot,
+                                          size_t mc, size_t nc, uint32_t act_threads, uint32_t aligned_tile_size) {
+    const bool   is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32);
+    const size_t tile     = HTP_MM_HMX_TILE_SIZE;
+    const size_t weight   = hex_align_up(is_quant ? (nc / 32) * (k / 32) * aligned_tile_size
+                                                  : nc * htp_tensor_get_row_size(wtype, k), tile);
+    const bool   direct   = wtype == HTP_TYPE_F8_E4M3;  // the HMX reads the raw tiles
+    const size_t scratch  = direct ? 0 : hex_align_up(nc * k * sizeof(uint16_t), tile);
+    const size_t col_sc   = direct ? hex_align_up((nc / 32) * HTP_MM_HMX_SCALE_BLOCK_SIZE, tile) : 0;
+    const size_t up       = hex_align_up(nc * r_tot * sizeof(uint16_t), tile);
+    const size_t out      = hex_align_up(mc * nc * sizeof(uint16_t), tile);
+
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_scales, tile);
+    VTCM_LAYOUT_ALLOC(off, off_act, hex_align_up(mc * k * sizeof(uint16_t), tile));
+    VTCM_LAYOUT_ALLOC(off, off_z, hex_align_up(mc * r_tot * sizeof(uint16_t), tile));
+    const size_t shared = off;
+    for (int i = 0; i < 2; i++) {
+        VTCM_LAYOUT_ALLOC(off, off_weight[i], weight);
+        VTCM_LAYOUT_ALLOC(off, off_scratch[i], scratch);
+        VTCM_LAYOUT_ALLOC(off, off_up[i], up);
+        VTCM_LAYOUT_ALLOC(off, off_dst[i], out);
+        VTCM_LAYOUT_ALLOC(off, off_col_scales[i], col_sc);
+    }
+    const size_t shared_size = off - shared;
+    const size_t min_f32     = hex_align_up((size_t) act_threads * HTP_MM_DMA_ACT_MULTIPLIER * k * sizeof(float), 128);
+    const size_t max_f32     = (size_t) act_threads * 64 * k * sizeof(float);
+    L->off_act_f32   = shared;
+    L->act_f32_bytes = hex_align_up(hex_smin(max_f32, hex_smax(min_f32, shared_size)), 128);
+    L->off_down      = shared;
+    L->down_bytes    = shared_size;  // >= one 32-rank column, as both weight buffers hold at least 32 columns
+    L->total_bytes   = shared + hex_smax(shared_size, L->act_f32_bytes);
+}
+
+// unit: what a chunk's columns are a multiple of: 32, 64 when a chunk holds the same columns of the output's two halves (an
+// activation over the pair), a head's width when it holds whole heads.
+static inline bool htp_mm_ex_solve(int wtype, uint32_t k, uint32_t r_tot, uint32_t n, uint32_t unit, uint32_t m, int n_threads,
+                                   uint32_t aligned_tile_size, size_t vtcm_budget, size_t * mc_out, size_t * nc_out,
+                                   int * act_threads_out, size_t * vtcm_size_out) {
+    const bool   is_quant = (wtype != HTP_TYPE_F16 && wtype != HTP_TYPE_F32);
+    const size_t per_n    = 2 * ((is_quant ? (size_t) (k / 32) * aligned_tile_size / 32 : htp_tensor_get_row_size(wtype, k)) +
+                              ((wtype == HTP_TYPE_F8_E4M3 ? 0 : k) + r_tot) * sizeof(uint16_t) +
+                              (wtype == HTP_TYPE_F8_E4M3 ? HTP_MM_HMX_SCALE_BLOCK_SIZE / 32 : 0));
+    const size_t per_m    = (k + r_tot) * sizeof(uint16_t);
+    const size_t per_mn   = 2 * sizeof(uint16_t);
+    const size_t overhead = 14 * HTP_MM_HMX_TILE_SIZE;
+
+    size_t best_blocks = SIZE_MAX;
+    for (int ats = n_threads; ats >= 1; ats /= 2) {
+        size_t mc = 0, nc = 0, total = 0;
+        // a batch of rows re-reads the weight and both LoRA factors
+        if (htp_mm_hmx_compute_chunks(vtcm_budget, overhead, per_n, per_m, per_mn, hex_align_up(m, 32), n,
+                                      (size_t) (n + r_tot) * HTP_MM_HMX_COST_W_DEQUANT, (size_t) m * HTP_MM_HMX_COST_A_CONVERT,
+                                      &mc, &nc, &total) != 0) {
+            continue;
+        }
+        nc -= nc % unit;
+        if (nc == 0) {
+            continue;
+        }
+        struct htp_mm_ex_vtcm_layout L;
+        htp_mm_ex_layout_build(&L, wtype, k, r_tot, mc, nc, (uint32_t) ats, aligned_tile_size);
+        if (L.total_bytes > vtcm_budget) {
+            continue;
+        }
+        const size_t blocks = (m + mc - 1) / mc;
+        if (blocks < best_blocks) {
+            best_blocks      = blocks;
+            *mc_out          = mc;
+            *nc_out          = nc;
+            *act_threads_out = ats;
+            *vtcm_size_out   = L.total_bytes;
+        }
+    }
+    return best_blocks != SIZE_MAX;
+}
+
+// --- nightmare (dit/136): MUL_MAT_EX with the base product on the INT8 HMX (W8A8), its LoRAs in fp16 beside it ---
+//
+// A batch's activations are quantized once. dit/137: a LoRA's z = x * down^T is an INT8 product of them too, the down factor made
+// into q8_0 tiles on the way; tiling x a second time in fp16 cost more than the base product gained. For each column
+// chunk the HMX makes z * up^T into the fp16 output tiles and the INT8 product into two 8-bit planes; the HVX threads add the
+// planes onto those tiles, and from there every output stage of the fp16 op runs as it is.
+struct htp_mm_ex_i8_layout {
+    size_t off_scales;       // fp16 scale blocks, as htp_mm_ex_vtcm_layout
+    size_t off_act;          // u8 activation tiles
+    size_t off_act_scales;   // a scale a row and K group
+    size_t off_wscale;       // a factor a weight column, or 32 times one
+    size_t off_z;            // rank tiles
+    size_t off_raw[2];       // weight tiles from DDR
+    size_t off_wt[2];        // s8 weight tiles, bias banks, column scales
+    size_t off_planes[2];    // the INT8 product
+    size_t off_up[2];        // fp16 up tiles
+    size_t off_dst[2];       // fp16 output tiles
+    size_t off_act_f32;      // the quantizer's rows, over the buffers above
+    size_t act_f32_per_thread;
+    size_t off_down;         // with LoRAs, over the same buffers: down tiles, their s8 form and z's planes
+    size_t down_bytes;
+    size_t wt_bias_offset;
+    size_t wt_scales_offset;
+    size_t total_bytes;
+};
+
+// What z's INT8 product takes for `ranks` ranks at once: the q8_0 tiles, the s8 tiles with bias banks and scales, the planes.
+static inline size_t htp_mm_ex_i8_down_bytes(uint32_t k, size_t mc_pad, size_t ranks, size_t * wt_off, size_t * bias_off, size_t * scales_off,
+                                             size_t * planes_off) {
+    const size_t T        = HTP_MM_HMX_TILE_SIZE;
+    const size_t n_groups = (k + HTP_MM_W8A8_KGROUP - 1) / HTP_MM_W8A8_KGROUP;
+    const size_t w_tiles  = hex_align_up(ranks * k, 256);
+    const size_t w_bias   = hex_align_up((ranks / 32) * n_groups * 512, 256);
+    *wt_off     = hex_align_up((ranks / 32) * (k / 32) * htp_tensor_get_tile_padded_size(HTP_TYPE_Q8_0), T);
+    *bias_off   = w_tiles;
+    *scales_off = w_tiles + w_bias;
+    *planes_off = *wt_off + hex_align_up(w_tiles + w_bias + hex_align_up(ranks * n_groups * sizeof(float), 256), T);
+    return *planes_off + hex_align_up(n_groups * mc_pad * ranks * 2, T);
+}
+
+static inline void htp_mm_ex_i8_layout_build(struct htp_mm_ex_i8_layout * L, uint32_t k, uint32_t r_tot, uint32_t n, size_t mc, size_t nc,
+                                             uint32_t n_threads, uint32_t aligned_tile_size) {
+    const size_t T        = HTP_MM_HMX_TILE_SIZE;
+    const size_t n_groups = (k + HTP_MM_W8A8_KGROUP - 1) / HTP_MM_W8A8_KGROUP;
+    const size_t mc_pad   = hex_align_up(mc, 64);
+    const size_t w_tiles  = hex_align_up(nc * k, 256);
+    const size_t w_bias   = hex_align_up((nc / 32) * n_groups * 512, 256);
+    const size_t w_scales = hex_align_up(nc * n_groups * sizeof(float), 256);
+
+    size_t off = 0;
+    VTCM_LAYOUT_ALLOC(off, off_scales, T);
+    VTCM_LAYOUT_ALLOC(off, off_act, hex_align_up(mc_pad * k, T));
+    VTCM_LAYOUT_ALLOC(off, off_act_scales, hex_align_up(n_groups * mc_pad * sizeof(float), T));
+    VTCM_LAYOUT_ALLOC(off, off_wscale, hex_align_up((size_t) n * sizeof(float), T));
+    VTCM_LAYOUT_ALLOC(off, off_z, hex_align_up(mc_pad * r_tot * sizeof(uint16_t), T));
+    const size_t shared = off;
+    for (int i = 0; i < 2; i++) {
+        VTCM_LAYOUT_ALLOC(off, off_raw[i], hex_align_up((nc / 32) * (k / 32) * aligned_tile_size, T));
+        VTCM_LAYOUT_ALLOC(off, off_wt[i], hex_align_up(w_tiles + w_bias + w_scales, T));
+        VTCM_LAYOUT_ALLOC(off, off_planes[i], hex_align_up(n_groups * mc_pad * nc * 2, T));
+        VTCM_LAYOUT_ALLOC(off, off_up[i], hex_align_up(nc * r_tot * sizeof(uint16_t), T));
+        VTCM_LAYOUT_ALLOC(off, off_dst[i], hex_align_up(mc_pad * nc * sizeof(uint16_t), T));
+    }
+    L->wt_bias_offset     = w_tiles;
+    L->wt_scales_offset   = w_tiles + w_bias;
+    L->off_act_f32        = shared;
+    L->act_f32_per_thread = hex_align_up((size_t) HTP_MM_W8A8_ACT_ROWS * k * sizeof(float), 128);
+    size_t end = hex_smax(off, shared + L->act_f32_per_thread * n_threads);
+    if (r_tot) {
+        size_t a, b, c, d;
+        end = hex_smax(end, shared + htp_mm_ex_i8_down_bytes(k, mc_pad, 32, &a, &b, &c, &d));
+    }
+    L->off_down   = shared;
+    L->down_bytes = end - shared;
+    L->total_bytes = end;
+}
+
+// Few row batches first (each re-reads and requantizes the whole weight), then wide column chunks. unit: as in htp_mm_ex_solve.
+static inline bool htp_mm_ex_i8_solve(uint32_t k, uint32_t r_tot, uint32_t n, uint32_t unit, uint32_t m, uint32_t n_threads,
+                                      uint32_t aligned_tile_size, size_t vtcm_budget, size_t * mc_out, size_t * nc_out, size_t * vtcm_size_out) {
+    if (k == 0 || m == 0 || n == 0 || k % 64 != 0 || k > 16 * HTP_MM_W8A8_KGROUP || n % 32 != 0) {
+        return false;
+    }
+    const size_t nc_max = hex_smin(n, 2048u / unit * unit);
+    const size_t nc_min = hex_smin(nc_max, hex_align_up(k >= 8192 ? 64u : 256u, unit));
+    size_t prev = 0;
+    for (uint32_t parts = 1; parts <= (m + 63) / 64; parts++) {
+        const size_t mc = hex_align_up((m + parts - 1) / parts, 64);
+        if (mc == prev) {
+            continue;
+        }
+        prev = mc;
+        for (size_t nc = nc_max - nc_max % unit; nc >= unit && (nc >= nc_min || mc == 64); nc -= unit) {
+            struct htp_mm_ex_i8_layout L;
+            htp_mm_ex_i8_layout_build(&L, k, r_tot, n, mc, nc, n_threads, aligned_tile_size);
+            if (L.total_bytes <= vtcm_budget) {
+                *mc_out        = mc;
+                *nc_out        = nc;
+                *vtcm_size_out = L.total_bytes;
+                return true;
+            }
+        }
     }
     return false;
 }

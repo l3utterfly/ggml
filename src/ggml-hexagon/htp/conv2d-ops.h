@@ -16,6 +16,7 @@ enum htp_conv2d_flags {
     HTP_CONV2D_UPSCALE2 = 1u << 2,
     HTP_CONV2D_CAUSAL3D = 1u << 3,
     HTP_CONV2D_DUP_UP_RESIDUAL = 1u << 4,
+    HTP_CONV2D_W8A8     = 1u << 5,  // nightmare (dit/178): the INT8 HMX; tile_w = groups a wave, n_tiles_per_block = output tiles held
 };
 
 struct htp_conv2d_kernel_params {

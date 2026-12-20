@@ -22,9 +22,12 @@ add_library(${HTP_LIB} SHARED
     hmx-queue.c
     htp-dcache.c
     matmul-ops.c
+    matmul-w8a8.c
     flash-attn-ops.c
+    flash-attn-w8a8.c
     gated-delta-net-ops.c
     conv2d-ops.c
+    conv2d-w8a8.c
     groupnorm-ops.c
     modulation-ops.c
     qknorm-rope-ops.c

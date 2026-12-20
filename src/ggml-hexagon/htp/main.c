@@ -39,8 +39,8 @@
 #define HMX_QUEUE_CAPACITY     128
 #define HMX_QUEUE_STACK_SIZE   16384
 #define WORK_QUEUE_CAPACITY    16
-#define WORK_QUEUE_STACK_SIZE  16384
-#define MAIN_THREAD_STACK_SIZE 32768
+#define WORK_QUEUE_STACK_SIZE  (__HVX_ARCH__ < 73 ? 262144 : 16384) // one line each: a moved line changes every skel (__LINE__)
+#define MAIN_THREAD_STACK_SIZE (__HVX_ARCH__ < 73 ? 262144 : 32768)
 
 _Static_assert(WORK_QUEUE_MAX_N_THREADS >= HTP_MAX_NTHREADS,
                "work-queue thread cap must be >= HTP_MAX_NTHREADS");
@@ -86,7 +86,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -100,24 +100,30 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
     return 0;
 }
 
-static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
+static _Atomic uint32_t nm_unmap_err_n, nm_unmap_err_last;
+
+static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
+    int err;
 #if __HVX_ARCH__ > 79
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
-        payload.request_id   = HAP_MEM_UNMAP;
+        payload.request_id    = HAP_MEM_UNMAP;
         payload.munmap.dsp_va = va;
         payload.munmap.len    = size;
-        HAP_mem_request(&payload);
-        return;
-    }
+        err = HAP_mem_request(&payload);
+    } else
 #endif
-
 #if __HVX_ARCH__ > 73
-    HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
+    err = HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
-    HAP_munmap((void *) (uintptr_t) va, (int) size);
+    err = HAP_munmap((void *) (uintptr_t) va, (int) size);
 #endif
+    if (err) {
+        nm_unmap_err_n++;
+        nm_unmap_err_last = (uint32_t) err;
+    }
+    return err;
 }
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
@@ -218,6 +224,7 @@ AEEResult htp_iface_close(remote_handle64 handle) {
         }
 
         // Free the unified block (ctx is the base address of the block)
+        qurt_mutex_destroy(&ctx->mmap_lock);
         free(ctx);
         h->ctx = NULL;
     }
@@ -233,11 +240,15 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
     }
     struct htp_context * ctx = h->ctx;
 
+    int err = AEE_ENOMEMORY;
+    qurt_mutex_lock(&ctx->mmap_lock);
+
     // See if we already have this mapping
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (m->fd == fd) {
-            return AEE_SUCCESS;
+        if (m->size && m->fd == fd) {
+            err = AEE_SUCCESS;
+            goto done;
         }
     }
 
@@ -249,7 +260,8 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
             uint64_t va = htp_mmap(fd, size, 0);
             if (va == 0) {
                 FARF(ERROR, "mmap failed : fd %u size %llu", fd, (unsigned long long) size);
-                return AEE_EFAILED;
+                err = AEE_EFAILED;
+                goto done;
             }
 
             m->base   = va;
@@ -257,11 +269,14 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
             m->size   = size;
             m->flags  = 0;
 
-            return AEE_SUCCESS;
+            err = AEE_SUCCESS;
+            goto done;
         }
     }
 
-    return AEE_ENOMEMORY;
+done:
+    qurt_mutex_unlock(&ctx->mmap_lock);
+    return err;
 }
 
 AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
@@ -271,27 +286,61 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
     }
     struct htp_context * ctx = h->ctx;
 
+    int err = AEE_SUCCESS;
+    qurt_mutex_lock(&ctx->mmap_lock);
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (fd < 0 || m->fd == fd) {
+        if (m->size && (fd == UINT32_MAX || m->fd == fd)) {
             FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
-            htp_munmap(m->base, m->size, m->flags);
+            const int e = htp_munmap(m->base, m->size, m->flags);
+            err = e ? e : err;
             m->size   = 0;
-            m->base   = NULL;
+            m->base   = 0;
             m->fd     = -1;
             m->flags  = 0;
         }
     }
 
-    return AEE_SUCCESS;
+    qurt_mutex_unlock(&ctx->mmap_lock);
+
+    return err;
 }
 
-static void vtcm_acquire(struct htp_context * ctx) {
+// dit/157: what this batch's buffers hold in their guard pages, read through the mappings the ops will use. The table finds a
+// mapping by fd alone, and the host reuses fds.
+static bool nm_check_guards(struct htp_context * ctx, struct htp_buf_desc * bufs, uint32_t n_bufs) {
+    for (uint32_t i = 0; i < n_bufs; i++) {
+        struct htp_buf_desc * b = &bufs[i];
+        if (!b->serial) continue;
+        uint32_t seen = HTP_GUARD_WRONG_SIZE;
+        for (uint32_t j = 0; j < HTP_MAX_MMAPS; j++) {
+            const struct htp_mmap * m = &ctx->mmap[j];
+            if (m->size >= HTP_GUARD_BYTES && m->base == b->base && m->size == b->size) {
+                const dma_addr_t addr = b->base + b->size - HTP_GUARD_BYTES;
+                const volatile uint32_t * g = (const volatile uint32_t *) (uintptr_t) addr;
+                if (addr > UINT32_MAX) {
+                    dma_sync_read(ctx->dma[0], ctx->vtcm_base, addr, 128);
+                    g = (const volatile uint32_t *) ctx->vtcm_base;
+                }
+                seen = g[0] == HTP_GUARD_MAGIC ? g[1] : HTP_GUARD_NO_MAGIC;
+                break;
+            }
+        }
+        b->observed = seen;
+        if (seen != b->serial) {
+            FARF(ERROR, "ggml-hex: stale mapping fd %u (expected %u, found %u)", b->fd, b->serial, seen);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int vtcm_acquire(struct htp_context * ctx) {
     if (!atomic_load(&ctx->vtcm_valid)) {
         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
         if (err != 0) {
             FARF(ERROR, "ggml-hex: failed to acquire VTCM: 0x%08x", (unsigned)err);
-            abort();
+            return err; // nightmare dit/105: replied as HTP_STATUS_VTCM_ACQUIRE, no abort() (GitHub #104)
         }
 
         atomic_store(&ctx->vtcm_needs_release, false);
@@ -300,6 +349,7 @@ static void vtcm_acquire(struct htp_context * ctx) {
         // Drop the priority to make sure we get the release callback from other GGML-HTP and QNN-HTP sessions
         HAP_compute_res_update_priority(ctx->vtcm_rctx, ctx->thread_prio + 10);
     }
+    return 0;
 }
 
 static void vtcm_release(struct htp_context * ctx) {
@@ -554,6 +604,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
     ctx->footprint = footprint;
+    qurt_mutex_init(&ctx->mmap_lock);
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
@@ -641,6 +692,21 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     }
 #else
     {
+        // nightmare dit/105 (GitHub #105, v73 chips whose HMX answers zeros): ask for the HMX clock too, as v75+ does;
+        // a firmware that refuses the v2 request gets the plain power-up below, as before. The result rides on HMX_LOCK.
+        HAP_power_request_t v2;
+        memset(&v2, 0, sizeof(HAP_power_request_t));
+        v2.type = HAP_power_set_HMX_v2;
+        v2.hmx_v2.set_power     = TRUE;
+        v2.hmx_v2.power_up      = TRUE;
+        v2.hmx_v2.set_clock     = TRUE;
+        v2.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        v2.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        v2.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        v2.hmx_v2.perf_mode     = HAP_CLK_PERF_HIGH;
+        ctx->hmx_power_rc = HAP_power_set((void *) ctx, &v2);
+    }
+    if (ctx->hmx_power_rc != AEE_SUCCESS) {
         // Power on HMX
         HAP_power_request_t request;
         memset(&request, 0, sizeof(HAP_power_request_t));
@@ -677,6 +743,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         dma_ptr_curr += size_dma_q;
     }
 
+    ctx->lora_tiles_base = NULL;
+    ctx->lora_tiles_size = 0;
     ctx->ddr_spad_size = 512 * 1024; // 512 KB
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
 
@@ -746,12 +814,18 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 
     vtcm_free(ctx);
 
+    free(ctx->lora_tiles_base);  // NULL until a LoRA ran
+    ctx->lora_tiles_base = NULL;
+
     if (ctx->ddr_spad_base) {
         free(ctx->ddr_spad_base);
         ctx->ddr_spad_base = NULL;
         ctx->ddr_spad_size = 0;
     }
 
+    // No jobs remain. Release cached device mappings while their table is still alive.
+    htp_iface_munmap(handle, UINT32_MAX);
+    qurt_mutex_destroy(&ctx->mmap_lock);
     free(ctx);
     h->ctx = NULL;
 
@@ -923,6 +997,8 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_MUL_MAT_NX:
             return op_matmul_nx(octx);
 
+        case HTP_OP_MUL_MAT_EX:
+            return op_matmul_ex(octx);
         case HTP_OP_MUL:
         case HTP_OP_ADD:
         case HTP_OP_SUB:
@@ -936,6 +1012,7 @@ static int execute_op(struct htp_ops_context * octx) {
             return op_group_norm(octx);
         case HTP_OP_RMS_NORM_MUL_SILU:
             return op_rms_norm_mul_silu(octx);
+        case HTP_OP_QKNORM_ROPE_HALF:
         case HTP_OP_QKNORM_ROPE:
             return op_qknorm_rope(octx);
         case HTP_OP_MODULATE:
@@ -973,6 +1050,7 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_GLU_SWIGLU_OAI:
         case HTP_OP_GLU_SWIGLU_CLAMP:
         case HTP_OP_GLU_GEGLU:
+        case HTP_OP_GLU_SITU:
         case HTP_OP_GLU_GEGLU_QUICK:
         case HTP_OP_GLU_GEGLU_ERF:
         case HTP_OP_GLU_REGLU:
@@ -1071,11 +1149,11 @@ static int execute_op(struct htp_ops_context * octx) {
 _Static_assert(HTP_MAX_MMAPS <= 64, "mmap reuse mask holds 64 slots");
 
 static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
-    b->base = NULL;
+    b->base = 0;
 
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = ctx->mmap + i;
-        if (m->size && m->fd == b->fd && m->flags == b->flags) {
+        if (m->size == b->size && m->size && m->fd == b->fd && m->flags == b->flags) {
             b->base   = m->base;
             *m_reuse |= (1ULL << i);
             return true;
@@ -1123,7 +1201,7 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
     return false;
 }
 
-static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
+static uint64_t prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
     assert(n_bufs <= HTP_MAX_MMAPS);
     uint64_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
     uint32_t b_reuse = 0; // buf reuse count
@@ -1142,7 +1220,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
 
-    if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
+    if (b_reuse == n_bufs) return 0; // all bufs reuse existing mappings
 
     // See how much vmem we have mmaped right now
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
@@ -1207,11 +1285,12 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
             }
             if (!mmap_buf(ctx, b)) {
                 FARF(ERROR, "prep-bufs : mmap failed after defragmentation (fd %u size %llu)", b->fd, (unsigned long long) b->size);
-                abort();
+                return b->size ? b->size : 1;
             }
             FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
         }
     }
+    return 0;
 }
 
 static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
@@ -1280,7 +1359,8 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
     const bool norm_or_modulation = octx->op == HTP_OP_GROUP_NORM || octx->op == HTP_OP_RMS_NORM_MUL_SILU ||
                                     octx->op == HTP_OP_MODULATE || octx->op == HTP_OP_GATED_RESIDUAL;
     const bool leader_only = octx->ctx->mdev.count > 1 &&
-                             (norm_or_modulation || octx->op == HTP_OP_CONV_2D || octx->op == HTP_OP_QKNORM_ROPE);
+                             (norm_or_modulation || octx->op == HTP_OP_CONV_2D || octx->op == HTP_OP_QKNORM_ROPE ||
+                              octx->op == HTP_OP_QKNORM_ROPE_HALF);
     if (leader_only) {
         // Each peer can hold clean as well as dirty lines from a previous use
         // of this shared buffer. Invalidate both before rank zero writes it.
@@ -1360,10 +1440,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
-    prep_op_bufs(ctx, bufs, n_bufs);
+    qurt_mutex_lock(&ctx->mmap_lock);
+    uint64_t unmapped = prep_op_bufs(ctx, bufs, n_bufs);
+    if (!unmapped && !nm_check_guards(ctx, bufs, n_bufs)) unmapped = 1;
+    qurt_mutex_unlock(&ctx->mmap_lock);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
 
-    prep_tensors(ctx, bufs, tens, n_tens);
+    uint64_t fail_detail = 0; // nightmare dit/105: the reply's cycles_start on a failure status
+    if (!unmapped) { prep_tensors(ctx, bufs, tens, n_tens); }
 
     struct htp_ops_context *octx = &ctx->octx;
     htp_ops_context_reset(octx, ctx);
@@ -1377,7 +1461,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     int op_status = HTP_STATUS_OK;
     octx->status  = HTP_STATUS_OK;
-    for (uint32_t i = 0; i < n_ops; i++) {
+    for (uint32_t i = 0; i < n_ops && !unmapped; i++) {
         struct profile_data prof;
 
         profile_start(ctx->profiler, &prof);
@@ -1405,6 +1489,15 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     }
     work_queue_suspend(ctx->work_queue);
 
+    if (unmapped) {
+        octx->status = HTP_STATUS_MMAP_FAILED;
+        fail_detail  = ((uint64_t) (unmapped >> 20) << 32) | n_bufs;
+    } else if (ctx->hmx_queue && ctx->hmx_queue->lock_err && octx->status == HTP_STATUS_OK) {
+        octx->status = HTP_STATUS_HMX_LOCK; // GitHub #105: HMX answering zeros on some v73 chips
+        fail_detail  = ((uint64_t) (uint32_t) ctx->hmx_queue->lock_err << 32) | (uint32_t) ctx->hmx_power_rc;
+        ctx->hmx_queue->lock_err = 0;
+    }
+
     // Flush remaining dirty tensors at the end of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
@@ -1422,8 +1515,10 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     rsp.n_tensors    = n_tens;
     rsp.n_ops        = n_ops;
     rsp.usecs        = batch_prof.usecs;
-    rsp.cycles_start = batch_prof.cycles_start;
+    rsp.cycles_start = fail_detail ? fail_detail : batch_prof.cycles_start;
     rsp.cycles_stop  = batch_prof.cycles_stop;
+    rsp.n_unmap_err    = nm_unmap_err_n;
+    rsp.last_unmap_err = nm_unmap_err_last;
 
     if (ctx->profiler == HTP_PROF_TRACE) {
         for (int t = 0; t <= HTP_MAX_NTHREADS; t++) {
@@ -1444,13 +1539,32 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
 
+// nightmare dit/105: a batch answered without running, so the host fails at once instead of waiting forever.
+static void reply_failed(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf,
+                         uint32_t status, uint64_t detail) {
+    struct htp_opbatch_rsp rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.seq          = req->seq;
+    rsp.status       = status;
+    rsp.n_bufs       = req->n_bufs;
+    rsp.n_tensors    = req->n_tensors;
+    rsp.n_ops        = req->n_ops;
+    rsp.cycles_start = detail;
+    struct dspqueue_buffer write_dbuf = *dbuf;
+    write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    int err = dspqueue_write(ctx->dsp_queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
+    if (err != 0) {
+        FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
+    }
+}
+
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
 
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
-    vtcm_acquire(ctx);
+    ctx->vtcm_err = vtcm_acquire(ctx);
 
     while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
         struct htp_opbatch_req req;
@@ -1482,7 +1596,22 @@ static void process_ops(struct htp_context * ctx) {
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
 
+        if (ctx->vtcm_err) {
+            reply_failed(ctx, &req, &dbuf, HTP_STATUS_VTCM_ACQUIRE, ((uint64_t) (uint32_t) ctx->vtcm_err << 32) | (uint32_t) (ctx->vtcm_size >> 10));
+            continue;
+        }
+        // The host solver and every DSP op must use the same worker count.
+        // Keep the physical pool intact so a later image can use all workers.
+        const uint32_t pool_size = ctx->n_threads;
+        if (req.n_threads && req.n_threads < pool_size) {
+            ctx->n_threads = req.n_threads;
+            ctx->n_threads_div = init_fastdiv_values(ctx->n_threads);
+        }
         process_opbatch(ctx, &req, &dbuf);
+        if (ctx->n_threads != pool_size) {
+            ctx->n_threads = pool_size;
+            ctx->n_threads_div = init_fastdiv_values(pool_size);
+        }
     }
 
     vtcm_release(ctx);

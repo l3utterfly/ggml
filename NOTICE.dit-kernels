@@ -3,15 +3,25 @@ Copyright (c) 2026 Abraham Paul Jaison
 
 https://github.com/AbrahamPaulJ/nightmare-mobile/tree/aa512f4f03ad61bec927c03134fb1d8dc8ca3952/backend-patches/dit
 
-Hexagon patches 030, 031, 039, 040, 041, 063 and 065 were adapted to
-this fork's session lifetime, tensor address ranges, DMA queues, VTCM
-layout and masked attention. The session self-test is opt-in here.
-OpenCL patches 067, 080, 081 and 085 were adapted to this fork's
-device discovery, graph execution and shared-library build.
+Updated from https://github.com/AbrahamPaulJ/nightmare-mobile/tree/4f93efc1875da60e206b541141cb070bc98c7847/backend-patches/dit
 
-Nightmare Mobile identifies its own contributions as CC BY-NC 4.0.
+Adapted Hexagon DMA, HVX and HMX kernels, fused projections and LoRAs,
+FP8 storage, W8A8 matmul, attention and convolution, graph dispatch,
+capability checks, queue handling and error recovery for this fork's
+session lifetime, 64-bit DMA addresses, VTCM layout and attention masks.
+The DiT engine selects kernels after on-device self-tests. OpenCL patches
+067, 080, 081 and 085 were adapted to this fork's device discovery, graph
+execution and shared-library build.
+
+Upstream publishes its contributions under CC BY-NC 4.0.
 https://creativecommons.org/licenses/by-nc/4.0/
-https://github.com/AbrahamPaulJ/nightmare-mobile/blob/aa512f4f03ad61bec927c03134fb1d8dc8ca3952/NOTICE
+https://github.com/AbrahamPaulJ/nightmare-mobile/blob/4f93efc1875da60e206b541141cb070bc98c7847/NOTICE
+Separate permissions from the author are independent of this notice.
+Pre-existing code retains its own copyright and license.
+
+INT8 attention and convolution use tile layouts and code from ggml in
+llama.cpp (fb8774a79, MIT, Copyright (c) 2023-2026 The ggml authors).
+https://github.com/ggml-org/llama.cpp/tree/fb8774a79/ggml/src/ggml-hexagon/htp
 
 Patch 067 incorporates the Mali and older-driver work from Fancy AI
 (Apache-2.0), https://github.com/Mr-J-369/Fancy-Ai .

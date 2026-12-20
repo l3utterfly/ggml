@@ -11,6 +11,11 @@ enum htp_status {
     HTP_STATUS_NO_SUPPORT     = 3,
     HTP_STATUS_INVAL_PARAMS   = 4,
     HTP_STATUS_VTCM_TOO_SMALL = 5,
+    // nightmare dit/105: failures the DSP used to abort() on, reported instead (GitHub #104, #105).
+    // The reply's cycles_start carries the detail: (a << 32) | b.
+    HTP_STATUS_MMAP_FAILED    = 6,  // a buffer would not map even after dropping every mapping: (size MB << 32) | n_bufs
+    HTP_STATUS_VTCM_ACQUIRE   = 7,  // HAP_compute_res_acquire_cached failed: (err << 32) | vtcm KB
+    HTP_STATUS_HMX_LOCK       = 8,  // HAP_compute_res_hmx_lock failed: (lock err << 32) | HMX power rc
 };
 
 // First set of values must match the ggml_type.
@@ -119,11 +124,13 @@ enum htp_op_code {
     HTP_OP_QKNORM_ROPE,
     HTP_OP_MODULATE,
     HTP_OP_GATED_RESIDUAL,
-
     HTP_OP_MUL_MAT_SEGMENTED,
     HTP_OP_CONV_2D,
     HTP_OP_GROUP_NORM,
     HTP_OP_RMS_NORM_MUL_SILU,
+    HTP_OP_GLU_SITU,  // nightmare dit/118; appended, so an older skel's numbering is unchanged
+    HTP_OP_QKNORM_ROPE_HALF,  // nightmare dit/119; appended (split-half pairs, qknorm-rope-ops.c)
+    HTP_OP_MUL_MAT_EX,        // nightmare dit/120; appended (a linear with its LoRAs, hmx-mm-ex.h)
     HTP_OP_INVALID
 };
 
@@ -172,6 +179,8 @@ struct htp_buf_desc {
     uint64_t base;     // base address
     uint64_t size;     // total size
     uint32_t flags;    // HTP_BUF_*
+    uint32_t serial;   // host allocation id, checked against the last page by the DSP
+    uint32_t observed; // serial read through this mapping
     uint32_t fd;       // file descriptor
 };
 
@@ -270,10 +279,18 @@ struct htp_opbatch_req {
     uint32_t n_tensors;   // Number of tensors
     uint32_t n_ops;       // Number of ops
     uint32_t n_traces;    // Number of trace descriptors per thread
+    uint32_t n_threads;   // Active HVX workers for this batch, bounded by the session pool
+    uint32_t reserved;
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
 };
+
+// dit/157: the first words of every shared buffer's last 4 KB page (its guard page), written at allocation
+#define HTP_GUARD_MAGIC 0x4e4d4744u
+#define HTP_GUARD_BYTES 4096u
+#define HTP_GUARD_NO_MAGIC 0u           // what the DSP reports when the page holds something else
+#define HTP_GUARD_WRONG_SIZE 0xffffffffu  // or when its mapping has another size
 
 struct htp_opbatch_rsp {
     uint64_t seq;            // Sequence number
@@ -285,6 +302,8 @@ struct htp_opbatch_rsp {
     uint32_t n_ops;          // Number of op profile descriptors
     uint32_t usecs;          // Number of usec
     uint32_t n_traces[HTP_MAX_NTHREADS + 1];
+    uint32_t n_unmap_err;    // dit/157: failed HAP_munmaps so far
+    uint32_t last_unmap_err; // and the last one's code
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };
 

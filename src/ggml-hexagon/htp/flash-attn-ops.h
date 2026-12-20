@@ -29,7 +29,8 @@ extern "C" {
 enum htp_fa_kernel_type {
     HTP_FA_KERNEL_UNSUPPORTED = 0,
     HTP_FA_KERNEL_HVX,
-    HTP_FA_KERNEL_HMX
+    HTP_FA_KERNEL_HMX,
+    HTP_FA_KERNEL_HMX_W8A8  // nightmare (dit/175): the INT8 HMX; Br is the query rows of a wave
 };
 
 // Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
@@ -157,12 +158,16 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                             size_t gqa_factor, size_t DK, size_t DV,
                                             size_t Br, size_t Bc, size_t n_threads,
                                             bool pipeline, bool is_q_fp32,
-                                            bool has_sinks, size_t n_heads) {
+                                            bool has_sinks, size_t n_heads, size_t keep_len) {
     const size_t g_br         = hex_align_up(gqa_factor * Br, HMX_FP16_TILE_N_ROWS);
     const size_t q_tile_size  = hex_align_up(g_br * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t o_tile_size  = hex_align_up(g_br * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t k_tile_size  = hex_align_up(Bc   * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t v_tile_size  = hex_align_up(Bc   * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    const size_t k_blk_size   = hex_align_up(Bc   * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    const size_t v_blk_size   = hex_align_up(Bc   * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    // nightmare (dit/145): keep_len > 0 (no mask): all keep_len keys' and values' tiles of a head stay in the mask's place, and the
+    // double buffers for them, which dit/130 left unused, are not laid out.
+    const size_t k_tile_size  = keep_len ? 0 : k_blk_size;
+    const size_t v_tile_size  = keep_len ? 0 : v_blk_size;
     const size_t s_tile_size  = hex_align_up(g_br * Bc   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
 
     // The rescale matrices are diagonal: the HMX kernels only ever load the g_br/32
@@ -178,7 +183,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t row_vec_size = hex_align_up(Bc   * sizeof(__fp16), 256);
     const size_t m_line_size  = hex_align_up(Bc   * sizeof(__fp16), 128);
     const size_t m_buf_slot   = hex_align_up(Br * m_line_size, 256);
-    const size_t m_buf_size   = m_buf_slot * HMX_FA_DMA_CACHE_SIZE;
+    const size_t m_buf_size   = keep_len ? (keep_len + Bc - 1) / Bc * (k_blk_size + v_blk_size) : m_buf_slot * HMX_FA_DMA_CACHE_SIZE;
     const size_t slopes_size  = hex_align_up(g_br * sizeof(__fp16), 128);
     const size_t sinks_size   = hex_round_up(n_heads * sizeof(float), 128);
 
@@ -228,6 +233,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_l_vec,         col_vec_size);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_id, 256);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_qk, 256);
+    off = keep_len ? hex_align_up(off, HTP_FA_HMX_TILE_SIZE) : off;
     VTCM_LAYOUT_ALLOC(off, off_mask_buf,      m_buf_size);
     VTCM_LAYOUT_ALLOC(off, off_slopes,        slopes_size);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, sinks_size, has_sinks);
@@ -251,9 +257,9 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 }
 
 // Exact VTCM usage for a given (gqa_factor, DK, DV, Br, Bc) configuration.
-static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads, bool pipeline, bool is_q_fp32, bool has_sinks, size_t n_heads) {
+static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads, bool pipeline, bool is_q_fp32, bool has_sinks, size_t n_heads, size_t keep_len) {
     struct hmx_fa_vtcm_layout L;
-    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_threads, pipeline, is_q_fp32, has_sinks, n_heads);
+    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_threads, pipeline, is_q_fp32, has_sinks, n_heads, keep_len);
     return L.total_bytes;
 }
 
@@ -333,7 +339,9 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                                          bool     is_q_fp32,
                                          bool     has_sinks,
                                          size_t   n_heads,
-                                         size_t   q_split) {
+                                         size_t   q_split,
+                                         bool     has_mask,
+                                         bool *   keep_out) {
     const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
     const size_t br_unit = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
@@ -350,18 +358,23 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
     if (qo_len <= 16 && kv_len <= 2048 && Bc_limit > 256) {
         Bc_limit = 256;
     }
-    // Cost coefficients calibrated from profiling
-    const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
-    const size_t c_iter_base  = 200;   // per-KV-iter base (HMX dot/update + DMA)
-    const size_t c_softmax    = 600;   // per 64-row vector chunk on HVX
+    // nightmare (dit/143): fitted to 320, 384 and 704 rows of 4122 tokens on v79 (66.4, 59.9 and 68.4 M cycles). The softmax goes
+    // with the keys a block holds: counted a block, 320 rows (5 vectors, one of 6 threads idle) looked cheapest.
+    const size_t c_q_fixed    = 370;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
+    const size_t c_iter_base  = 90;    // per-KV-iter base (HMX dot/update + DMA)
+    const size_t c_vec_base   = 155;   // per 64-row vector chunk and KV-iter
+    const size_t c_softmax    = 600;   // per 64-row vector chunk and 1024 keys
+    const size_t c_reload     = 130;   // per Q block and 1024 keys, when K and V are not kept (dit/130: 75 to 66 M cycles)
 
     size_t best_cost = SIZE_MAX, best_mn = 0;
     size_t best_Br = 0, best_Bc = 0;
+    bool   best_keep = false;
 
+    for (int keep = can_pipeline && !has_mask ? 1 : 0; keep >= 0; --keep)
     for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
         // Try all Bc candidates from Bc_limit down to bc_unit
         for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_threads, can_pipeline, is_q_fp32, has_sinks, n_heads);
+            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_threads, can_pipeline, is_q_fp32, has_sinks, n_heads, keep ? kv_len : 0);
             if (vtcm_needed <= vtcm_budget) {
                 // This Bc fits for this Br!
                 const size_t q_blocks       = (qo_len + Br - 1) / Br;
@@ -372,9 +385,12 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                 const size_t n_use          = n_row_vec_cnt < actual_threads ? n_row_vec_cnt : actual_threads;
                 const size_t vecs_per_t     = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
 
-                const size_t c_iter_actual  = c_iter_base + c_softmax * vecs_per_t;
-                const size_t q_blocks_nsp   = (q_blocks + q_split - 1) / (q_split ? q_split : 1);
-                const size_t cost           = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
+                const size_t q_blocks_nsp   = hmx_ceil_div(q_blocks, q_split ? q_split : 1);
+                const size_t c_iter_actual  = c_iter_base + c_vec_base * vecs_per_t;
+                const size_t cost           = has_mask
+                    ? q_blocks_nsp * (800 + kv_blocks * (200 + 600 * vecs_per_t))
+                    : q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual +
+                                       (c_softmax * vecs_per_t + (keep ? 0 : c_reload)) * kv_len / 1024);
                 const size_t mn             = Br * Bc;
 
                 if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
@@ -382,6 +398,7 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
                     best_mn   = mn;
                     best_Br   = Br;
                     best_Bc   = Bc;
+                    best_keep = keep != 0;
                 }
                 // Since we iterate Bc from largest to smallest, this is the largest Bc that fits
                 // for this Br. We can break to the next Br.
@@ -400,6 +417,7 @@ static inline int hmx_fa_find_chunk_size(size_t * Br_out,
 
     *Br_out = best_Br;
     *Bc_out = best_Bc;
+    *keep_out = best_keep;
     return 0;
 }
 

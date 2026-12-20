@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <dspqueue.h>
+#include <qurt.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -85,8 +86,11 @@ struct htp_ops_context {
 // Main context for htp DSP backend
 struct htp_context {
     dspqueue_t             dsp_queue;
+    int                    vtcm_err;     // nightmare dit/105: the failed VTCM acquire, replied to every batch
+    int                    hmx_power_rc; // nightmare dit/105: HMX power-up result (v2 clock vote, else v1)
 
     struct htp_mmap        mmap[HTP_MAX_MMAPS];
+    qurt_mutex_t           mmap_lock;    // nightmare dit/152: the host maps/unmaps on an RPC thread while a batch maps its own
     dma_queue_t            dma[HTP_MAX_NTHREADS];
     struct htp_thread_trace trace[HTP_MAX_NTHREADS + 1];
     work_queue_t           work_queue;
@@ -114,6 +118,10 @@ struct htp_context {
     // Persistent DDR scratchpad for MUL_MAT_ID mappings
     void *                 ddr_spad_base;
     size_t                 ddr_spad_size;
+
+    // nightmare (dit/124): MUL_MAT_EX's LoRA factors as HMX tiles, kept between the row batches of one op
+    void *                 lora_tiles_base;
+    size_t                 lora_tiles_size;
 
     struct htp_mdev_group  mdev;
     struct htp_ops_context octx;
@@ -157,6 +165,7 @@ int op_group_norm(struct htp_ops_context * octx);
 int op_rms_norm_mul_silu(struct htp_ops_context * octx);
 int op_matmul(struct htp_ops_context * octx);
 int op_matmul_segmented(struct htp_ops_context * octx);
+int op_matmul_ex(struct htp_ops_context * octx);  // nightmare dit/120
 int op_matmul_id(struct htp_ops_context * octx);
 int op_matmul_nx(struct htp_ops_context * octx);
 int op_matmul_id_nx(struct htp_ops_context * octx);

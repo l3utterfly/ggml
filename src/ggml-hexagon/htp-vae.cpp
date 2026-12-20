@@ -1,5 +1,8 @@
 #include "htp-vae.h"
 #include "htp/conv2d-ops.h"
+#include "htp/conv2d-w8a8.h"
+#include <cstdlib>
+#include <cstring>
 #include "htp/groupnorm-ops.h"
 
 #include <algorithm>
@@ -17,6 +20,32 @@ static bool conv2d_layout(
     const uint32_t oc = causal3d ? (uint32_t) (op->src[0]->ne[3] / ic) :
                                    (uint32_t) op->src[0]->ne[3];
     const uint32_t ic_padded = causal3d ? (ic + 31u) & ~31u : ic;
+    // nightmare (dit/178): the INT8 HMX where fp16 HMX is wrong
+    if (htp_session_i8only(sess)) {
+        struct cv_i8_layout L;
+        static const char * i8_env = std::getenv("NM_CONV_I8");
+        if (!htp_session_w8a8(sess) || opt_arch < 73 || causal3d || op->src[3] ||
+            (i8_env && std::atoi(i8_env) == 0) || htp_session_mdev_count(sess) > 1 ||
+            htp_session_n_threads(sess) > 16 || htp_tensor_maps_extended(op->src[0]) ||
+            htp_tensor_maps_extended(op->src[1]) || htp_tensor_maps_extended(op->src[2]) ||
+            !cv_i8_solve(&L, kh * kw * ic, oc, htp_session_n_threads(sess), htp_session_vtcm_size(sess))) {
+            return false;
+        }
+        memset(kparams, 0, sizeof(*kparams));
+        kparams->kw                = kw;
+        kparams->kh                = kh;
+        kparams->kd                = 1;
+        kparams->ic                = ic;
+        kparams->ic_padded         = ic;
+        kparams->oc                = oc;
+        kparams->tile_w            = L.groups;
+        kparams->n_tiles_per_block = L.nct;
+        kparams->n_tiles           = (oc + 31u) / 32u;
+        kparams->vtcm_size         = (uint32_t) L.total;
+        kparams->flags             = HTP_CONV2D_W8A8 | ((op->op == GGML_OP_CONV_2D_BIAS || op->src[2] != nullptr) ? HTP_CONV2D_BIAS : 0) |
+                                     (op->op == GGML_OP_CONV_2D_UPSCALE && ggml_get_op_params_i32(op, 6) == 2 ? HTP_CONV2D_UPSCALE2 : 0);
+        return true;
+    }
     const uint32_t ow = (uint32_t) op->ne[0];
     const uint32_t oh = (uint32_t) op->ne[1];
     const uint32_t input_element_size = (uint32_t) ggml_type_size(op->src[1]->type);

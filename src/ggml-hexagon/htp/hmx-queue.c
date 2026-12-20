@@ -17,7 +17,12 @@
 static inline void hmx_lock(hmx_queue_t q)
 {
     if (!q->hmx_locked) {
-        HAP_compute_res_hmx_lock(q->hap_rctx);
+        int err = HAP_compute_res_hmx_lock(q->hap_rctx); // nightmare dit/105: checked (GitHub #105)
+        if (err != 0) {
+            q->lock_err = err;
+            FARF(ERROR, "ggml-hex: HMX lock failed: 0x%08x", (unsigned) err);
+            return;
+        }
         q->hmx_locked = true;
     }
 }
@@ -46,6 +51,7 @@ static inline void hmx_queue_process(hmx_queue_t q, bool* killed) {
                 case HMX_QUEUE_WAKEUP:  hmx_lock(q);    break;
                 default:
                     hmx_lock(q);
+                    if (!q->hmx_locked) break;
                     htp_trace_event_start(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);
                     d->func(d->data);
                     htp_trace_event_stop(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);

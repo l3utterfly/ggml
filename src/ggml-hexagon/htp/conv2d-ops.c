@@ -1115,6 +1115,8 @@ static void conv2d_pipeline_worker(unsigned int nth, unsigned int ith, void * da
     conv2d_store_output_worker(nth, ith, &st->store);
 }
 
+int hmx_conv2d_w8a8(struct htp_ops_context * octx);  // nightmare (dit/178): conv2d-w8a8.c
+
 int op_conv2d(struct htp_ops_context * octx) {
     const struct htp_tensor * weight = octx->src[0];
     const struct htp_tensor * src = octx->src[1];
@@ -1167,6 +1169,13 @@ int op_conv2d(struct htp_ops_context * octx) {
         (dst->ne[0] != 2u * src->ne[0] || dst->ne[1] != 2u * src->ne[1] ||
          dst->ne[2] != weight->ne[3] || src->ne[2] != weight->ne[2])) {
         return HTP_STATUS_NO_SUPPORT;
+    }
+    if (kp->flags & HTP_CONV2D_W8A8) {
+        if (htp_tensor_is_extended(weight) || htp_tensor_is_extended(src) || htp_tensor_is_extended(dst) ||
+            (octx->src[2] && htp_tensor_is_extended(octx->src[2]))) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        return hmx_conv2d_w8a8(octx);
     }
 
     const uint32_t oc = kp->oc;

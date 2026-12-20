@@ -18,6 +18,24 @@
 #include "ggml-common.h"
 #include "ggml-impl.h"
 
+// nightmare (dit/133, the fix nm-ace-speed made for ACE-Step's planner): two f32 blocks of 32 scaled to the int8 range, as
+// fp16, and their scales d = max / 127, as fp16, in *vd_hf; vmax0 and vmax1 hold a block's largest magnitude in every lane.
+// The division runs in f32: in fp16 the reciprocal of d overflows below d = 1.5e-5 (a block under 0.002 got a garbage scale)
+// and a block over 65504 is infinite. The kernels multiply by the stored fp16 d, so the blocks are divided by that one.
+static inline HVX_Vector hvx_q8_scale_blocks(HVX_Vector vx0, HVX_Vector vx1, HVX_Vector vmax0, HVX_Vector vmax1, HVX_Vector * vd_hf) {
+    const HVX_Vector     v_inv127 = hvx_vec_splat_f32(1.0f / 127.0f);
+    const HVX_Vector     v_zero   = Q6_V_vzero();
+    const HVX_Vector     vd       = hvx_vec_f32_to_f16(hvx_vec_mul_f32_f32(vmax0, v_inv127), hvx_vec_mul_f32_f32(vmax1, v_inv127));
+    const HVX_VectorPair vd_sf    = hvx_vec_f16_to_f32(vd);
+    const HVX_Vector     vd0      = Q6_V_lo_W(vd_sf);
+    const HVX_Vector     vd1      = Q6_V_hi_W(vd_sf);
+    // a block whose scale rounds to zero quantizes to zeros
+    const HVX_Vector     vi0      = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vd0, v_zero), hvx_vec_inverse_f32(vd0), v_zero);
+    const HVX_Vector     vi1      = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vd1, v_zero), hvx_vec_inverse_f32(vd1), v_zero);
+    *vd_hf = vd;
+    return hvx_vec_f32_to_f16(hvx_vec_mul_f32_f32(vx0, vi0), hvx_vec_mul_f32_f32(vx1, vi1));
+}
+
 static inline void hvx_quantize_row_q8_0_f32(void * restrict dst_ptr, const float * restrict src_ptr, int n) {
     const int nb = n / QK8_0;
     block_q8_0 * dst = (block_q8_0 *) dst_ptr;
@@ -32,31 +50,9 @@ static inline void hvx_quantize_row_q8_0_f32(void * restrict dst_ptr, const floa
         HVX_Vector vmax2_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[2]));
         HVX_Vector vmax3_sf = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[3]));
 
-        HVX_Vector vx0_qf = Q6_Vqf32_vsub_VsfVsf(vx[0], zero);
-        HVX_Vector vx1_qf = Q6_Vqf32_vsub_VsfVsf(vx[1], zero);
-        HVX_Vector vx2_qf = Q6_Vqf32_vsub_VsfVsf(vx[2], zero);
-        HVX_Vector vx3_qf = Q6_Vqf32_vsub_VsfVsf(vx[3], zero);
-
-        HVX_Vector vmax0_qf = Q6_Vqf32_vsub_VsfVsf(vmax0_sf, zero);
-        HVX_Vector vmax1_qf = Q6_Vqf32_vsub_VsfVsf(vmax1_sf, zero);
-        HVX_Vector vmax2_qf = Q6_Vqf32_vsub_VsfVsf(vmax2_sf, zero);
-        HVX_Vector vmax3_qf = Q6_Vqf32_vsub_VsfVsf(vmax3_sf, zero);
-
-        HVX_Vector vmax01_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vmax1_qf, vmax0_qf)));
-        HVX_Vector vmax23_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vmax3_qf, vmax2_qf)));
-
-        HVX_Vector vx01_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vx1_qf, vx0_qf)));
-        HVX_Vector vx23_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vx3_qf, vx2_qf)));
-
-        HVX_Vector vd01_qf16 = Q6_Vqf16_vmpy_VhfVhf(vmax01_hf, Q6_Vh_vsplat_R(0x2008));  // 1.0 / 127.0
-        HVX_Vector vd23_qf16 = Q6_Vqf16_vmpy_VhfVhf(vmax23_hf, Q6_Vh_vsplat_R(0x2008));  // 1.0 / 127.0
-        HVX_Vector vd01_hf   = Q6_Vhf_equals_Vqf16(vd01_qf16);
-        HVX_Vector vd23_hf   = Q6_Vhf_equals_Vqf16(vd23_qf16);
-
-        HVX_Vector vd01_inv_hf = hvx_vec_inverse_f16(vd01_hf);
-        HVX_Vector vd23_inv_hf = hvx_vec_inverse_f16(vd23_hf);
-        vx01_hf              = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx01_hf, vd01_inv_hf));
-        vx23_hf              = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vx23_hf, vd23_inv_hf));
+        HVX_Vector vd01_hf, vd23_hf;
+        HVX_Vector vx01_hf = hvx_q8_scale_blocks(vx[0], vx[1], vmax0_sf, vmax1_sf, &vd01_hf);
+        HVX_Vector vx23_hf = hvx_q8_scale_blocks(vx[2], vx[3], vmax2_sf, vmax3_sf, &vd23_hf);
 
         HVX_Vector vx01_i16 = hvx_vec_i16_from_hf_rnd_sat(vx01_hf);
         HVX_Vector vx23_i16 = hvx_vec_i16_from_hf_rnd_sat(vx23_hf);

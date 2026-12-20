@@ -2164,6 +2164,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_opt_step_sgd(params, tensor);
             }
             break;
+        case GGML_OP_MUL_MAT_EX:
         case GGML_OP_MUL_MAT_SEGMENTED:
         case GGML_OP_QKNORM_ROPE:
         case GGML_OP_GROUP_NORM_AFFINE_SILU:
@@ -2524,6 +2525,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = n_threads;
             } break;
+        case GGML_OP_MUL_MAT_EX:
         case GGML_OP_MUL_MAT_SEGMENTED:
         case GGML_OP_QKNORM_ROPE:
         case GGML_OP_GROUP_NORM_AFFINE_SILU:

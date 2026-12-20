@@ -1135,9 +1135,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONV_3D_CAUSAL",
     "CONV_2D_BIAS",
     "CONV_2D_UPSCALE",
+    "MUL_MAT_EX",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1261,9 +1262,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "causal_conv3d(x)",
     "conv2d(x)+b",
     "conv2d(upscale(x))",
+    "x*w+lora",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3279,6 +3281,19 @@ struct ggml_tensor * ggml_qknorm_rope(
     return result;
 }
 
+// nightmare (dit/119): split-half pairs (j, j + d/2), op_params[1] = 1 (ggml.h)
+struct ggml_tensor * ggml_qknorm_rope_half(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * theta,
+        float                 eps) {
+    GGML_ASSERT(a->ne[0] % 2 == 0);
+    struct ggml_tensor * result = ggml_qknorm_rope(ctx, a, weight, theta, eps);
+    ggml_set_op_params_i32(result, 1, 1);
+    return result;
+}
+
 // ggml_rms_norm_back
 
 struct ggml_tensor * ggml_rms_norm_back(
@@ -3433,6 +3448,152 @@ struct ggml_tensor * ggml_modulate(
     result->src[2] = shift0;
     result->src[3] = scale1;
     result->src[4] = shift1;
+    return result;
+}
+
+// nightmare (dit/120)
+struct ggml_tensor * ggml_mul_mat_ex(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * bias,
+        int                   n_lora,
+        struct ggml_tensor ** down,
+        struct ggml_tensor ** up,
+        const float         * scale,
+        enum ggml_mul_mat_ex_act act) {
+    GGML_ASSERT(w->ne[0] == x->ne[0] && x->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(n_lora >= 0 && n_lora <= GGML_MUL_MAT_EX_MAX_LORA);
+    if (bias != NULL) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == w->ne[1] && ggml_is_contiguous(bias));
+    }
+
+    GGML_ASSERT(act != GGML_MUL_MAT_EX_SITU || w->ne[1] % 2 == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, act == GGML_MUL_MAT_EX_SITU ? w->ne[1] / 2 : w->ne[1], x->ne[1]);
+    ggml_set_op_params_i32(result, 0, n_lora);
+    ggml_set_op_params_i32(result, 4, (int32_t) act);
+    result->op     = GGML_OP_MUL_MAT_EX;
+    result->src[0] = w;
+    result->src[1] = x;
+    result->src[2] = bias;
+    for (int i = 0; i < n_lora; ++i) {
+        GGML_ASSERT(down[i]->ne[0] == w->ne[0] && up[i]->ne[1] == w->ne[1] && down[i]->ne[1] == up[i]->ne[0]);
+        GGML_ASSERT(down[i]->type == GGML_TYPE_F32 || down[i]->type == GGML_TYPE_F16 || down[i]->type == GGML_TYPE_BF16);
+        GGML_ASSERT(up[i]->type == GGML_TYPE_F32 || up[i]->type == GGML_TYPE_F16 || up[i]->type == GGML_TYPE_BF16);
+        ggml_set_op_params_f32(result, 1 + i, scale[i]);
+        result->src[3 + 2 * i] = down[i];
+        result->src[4 + 2 * i] = up[i];
+    }
+    return result;
+}
+
+// nightmare (dit/154)
+struct ggml_tensor * ggml_mul_mat_ex_swiglu(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        struct ggml_tensor  * x) {
+    GGML_ASSERT(gate->type == up->type && ggml_are_same_shape(gate, up));
+    struct ggml_tensor * result = ggml_mul_mat_ex(ctx, up, x, NULL, 0, NULL, NULL, NULL, GGML_MUL_MAT_EX_NONE);
+    ggml_set_op_params_i32(result, 4, (int32_t) GGML_MUL_MAT_EX_SWIGLU);
+    result->src[9] = gate;
+    return result;
+}
+
+// nightmare (dit/128)
+struct ggml_tensor * ggml_mul_mat_ex_scaled(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * bias,
+        int                   n_lora,
+        struct ggml_tensor ** down,
+        struct ggml_tensor ** up,
+        const float         * scale,
+        struct ggml_tensor  * weight_scale,
+        float                 x_scale) {
+    GGML_ASSERT(x_scale > 0.0f);
+    GGML_ASSERT(weight_scale == NULL || (weight_scale->type == GGML_TYPE_F32 &&
+                (ggml_nelements(weight_scale) == 1 || ggml_nelements(weight_scale) == w->ne[1])));
+    struct ggml_tensor * result = ggml_mul_mat_ex(ctx, w, x, bias, n_lora, down, up, scale, GGML_MUL_MAT_EX_NONE);
+    ggml_set_op_params_f32(result, 6, x_scale);
+    result->src[9] = weight_scale;
+    return result;
+}
+
+// nightmare (dit/160)
+struct ggml_tensor * ggml_mul_mat_ex_set_weight_scale(
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * gate_scale) {
+    const int  n_lora = ggml_get_op_params_i32(a, 0);
+    const bool swiglu = ggml_get_op_params_i32(a, 4) == GGML_MUL_MAT_EX_SWIGLU;
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_EX && ggml_get_op_params_i32(a, 4) != GGML_MUL_MAT_EX_NONE);
+    // SITU has no theta/gate weight in slot 9, so three pairs and a scale fit.
+    const int limit = ggml_get_op_params_i32(a, 4) == GGML_MUL_MAT_EX_SITU ? 10 : 9;
+    GGML_ASSERT(3 + 2 * n_lora + (swiglu ? 1 : 0) < limit && swiglu == (gate_scale != NULL));
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_nelements(scale) == 1);
+    GGML_ASSERT(!gate_scale || (gate_scale->type == GGML_TYPE_F32 && ggml_nelements(gate_scale) == 1));
+    ggml_set_op_params_i32(a, 7, 1);
+    a->src[3 + 2 * n_lora] = scale;
+    if (gate_scale) {
+        a->src[4 + 2 * n_lora] = gate_scale;
+    }
+    return a;
+}
+
+// nightmare (dit/164)
+struct ggml_tensor * ggml_mul_mat_ex_set_out_scale(
+        struct ggml_tensor  * a,
+        float                 x_scale) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_EX && ggml_get_op_params_i32(a, 4) == GGML_MUL_MAT_EX_HEADS && x_scale > 0.0f);
+    ggml_set_op_params_f32(a, 6, x_scale);
+    return a;
+}
+
+// nightmare (dit/161)
+struct ggml_tensor * ggml_mul_mat_ex_set_rope_pairs(
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_EX && ggml_get_op_params_i32(a, 4) == GGML_MUL_MAT_EX_HEADS_QKNORM);
+    ggml_set_op_params_i32(a, 4, GGML_MUL_MAT_EX_HEADS_QKNORM_PAIRS);
+    return a;
+}
+
+// nightmare (dit/122)
+struct ggml_tensor * ggml_mul_mat_ex_heads(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        int                   n_lora,
+        struct ggml_tensor ** down,
+        struct ggml_tensor ** up,
+        const float         * scale,
+        int64_t               head_dim,
+        struct ggml_tensor  * norm,
+        struct ggml_tensor  * theta,
+        float                 eps,
+        enum ggml_type        type) {
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
+    GGML_ASSERT(head_dim > 0 && w->ne[1] % head_dim == 0 && (norm == NULL) == (theta == NULL));
+    if (norm != NULL) {
+        GGML_ASSERT(norm->type == GGML_TYPE_F32 && ggml_nelements(norm) == head_dim);
+        GGML_ASSERT(theta->type == GGML_TYPE_F32 && ggml_nelements(theta) >= x->ne[1] * 2 * head_dim);
+    }
+    struct ggml_tensor * result = ggml_mul_mat_ex(ctx, w, x, NULL, n_lora, down, up, scale, GGML_MUL_MAT_EX_NONE);
+    result->type  = type;
+    result->ne[0] = head_dim;
+    result->ne[1] = x->ne[1];
+    result->ne[2] = w->ne[1] / head_dim;
+    result->nb[0] = ggml_type_size(type);
+    result->nb[1] = result->nb[0] * result->ne[0];
+    result->nb[2] = result->nb[1] * result->ne[1];
+    result->nb[3] = result->nb[2] * result->ne[2];
+    ggml_set_op_params_i32(result, 4, norm != NULL ? GGML_MUL_MAT_EX_HEADS_QKNORM : GGML_MUL_MAT_EX_HEADS);
+    ggml_set_op_params_f32(result, 5, eps);
+    result->src[2] = norm;
+    result->src[9] = theta;
     return result;
 }
 

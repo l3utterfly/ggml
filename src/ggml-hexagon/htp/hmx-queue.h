@@ -52,6 +52,7 @@ struct hmx_queue_s {
     void *           stack;
     uint32_t         hap_rctx;
     bool             hmx_locked;
+    int              lock_err;   // nightmare dit/105: HAP_compute_res_hmx_lock's last failure, 0 = none
     struct htp_thread_trace * trace;
     bool             external_mem; // memory owned externally
 };

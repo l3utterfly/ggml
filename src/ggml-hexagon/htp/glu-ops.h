@@ -20,6 +20,7 @@ _Static_assert(sizeof(struct htp_glu_kernel_params) <= 128, "htp_glu_kernel_para
 
 static inline bool htp_op_is_glu(uint32_t opcode) {
     switch (opcode) {
+        case HTP_OP_GLU_SITU:
         case HTP_OP_GLU_SWIGLU:
         case HTP_OP_GLU_SWIGLU_OAI:
         case HTP_OP_GLU_SWIGLU_CLAMP:

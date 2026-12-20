@@ -141,11 +141,14 @@ static std::string format_kernel_params(const htp_opnode & node) {
 
     if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||
         node.opcode == HTP_OP_MUL_MAT_NX || node.opcode == HTP_OP_MUL_MAT_ID_NX ||
-        node.opcode == HTP_OP_MUL_MAT_ADD) {
+        node.opcode == HTP_OP_MUL_MAT_ADD || node.opcode == HTP_OP_MUL_MAT_EX ||
+        node.opcode == HTP_OP_MUL_MAT_SEGMENTED) {
         const auto * kparams = node.kparams<htp_mm_kernel_params>();
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;
-        if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
+        if (type == HTP_MM_KERNEL_HMX_W8A8_2D) {
+            path = "hmx-w8a8";
+        } else if (type == HTP_MM_KERNEL_HMX_2D || type == HTP_MM_KERNEL_HMX_BATCHED) {
             path = (kparams->tile_size > 0) ? "hmx-tiled" : "hmx-flat";
         } else if (type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
                    type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM) {
@@ -159,7 +162,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const char * path = "unknown";
         int32_t type = kparams->kernel_type;
         if (type == HTP_FA_KERNEL_HMX) {
-            path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+            path = kparams->u.hmx.pipeline == 2 ? "hmx-keep" : kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
+        } else if (type == HTP_FA_KERNEL_HMX_W8A8) {
+            path = "hmx-w8a8";
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }

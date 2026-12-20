@@ -613,6 +613,7 @@ extern "C" {
         GGML_OP_CONV_3D_CAUSAL,
         GGML_OP_CONV_2D_BIAS,
         GGML_OP_CONV_2D_UPSCALE,
+        GGML_OP_MUL_MAT_EX,
 
         GGML_OP_COUNT,
     };
@@ -1428,6 +1429,17 @@ extern "C" {
             struct ggml_tensor  * theta,
             float                 eps);
 
+    // nightmare (dit/119): as ggml_qknorm_rope for a split-half rope: a's channels rotate in pairs (j, j + d/2) and the
+    // output holds each rotated pair at (2j, 2j + 1), the order ggml_qknorm_rope gives after its interleave permutation
+    // (q.k unchanged when q and k both take it). weight is in a's own channel order. op_params[1] = 1 marks it; a
+    // backend that does not know the mode must refuse it (ggml-hexagon v69-v81 skels built with dit/119 run it).
+    GGML_API struct ggml_tensor * ggml_qknorm_rope_half(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * theta,
+            float                 eps);
+
     // group normalize along ne0*ne1*n_groups
     // used in stable-diffusion
     GGML_API struct ggml_tensor * ggml_group_norm(
@@ -1465,6 +1477,91 @@ extern "C" {
             struct ggml_tensor  * weight,
             int                   norm_dim,
             float                 eps);
+
+    // nightmare (dit/120): a linear layer with its runtime LoRAs as one op.
+    //   result = x * w^T + bias + sum_i scale[i] * (x * down[i]^T) * up[i]^T
+    // w [K, N] any matmul weight type, x [K, M] F32, bias [N] F32 or NULL, down[i] [K, R_i], up[i] [R_i, N] F32 or F16.
+    // act GGML_MUL_MAT_EX_SITU (dit/121) also applies MOSS-Image's activation, so the result is [N/2, M]: the first half of
+    // the outputs is the value v, the second the gate g, result = 4*tanh(g/4) * sigmoid(g) * 25*tanh(v/25).
+    // src: w, x, bias, then down, up per LoRA. op params: 0 = n_lora, 1.. = scales, 4 = act.
+    #define GGML_MUL_MAT_EX_MAX_LORA 3
+    enum ggml_mul_mat_ex_act {
+        GGML_MUL_MAT_EX_NONE = 0,
+        GGML_MUL_MAT_EX_SITU = 1,
+        GGML_MUL_MAT_EX_HEADS = 2,         // ggml_mul_mat_ex_heads without a norm
+        GGML_MUL_MAT_EX_HEADS_QKNORM = 3,  // with it
+        GGML_MUL_MAT_EX_GELU_QUICK = 4,    // x * sigmoid(1.702 x) of the output, what ggml-hexagon makes of GGML_UNARY_OP_GELU too
+        GGML_MUL_MAT_EX_GELU = 5,          // ggml_gelu of the output (dit/135)
+        GGML_MUL_MAT_EX_SWIGLU = 6,        // ggml_mul_mat_ex_swiglu (dit/154)
+        GGML_MUL_MAT_EX_HEADS_QKNORM_PAIRS = 7,  // HEADS_QKNORM with ggml_qknorm_rope's pairs (dit/161)
+    };
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * bias,
+            int                   n_lora,
+            struct ggml_tensor ** down,
+            struct ggml_tensor ** up,
+            const float         * scale,
+            enum ggml_mul_mat_ex_act act);
+
+    // nightmare (dit/154): (x @ up) * silu(x @ gate), a SwiGLU feed-forward's first half as one op: the two products' rows never
+    // reach DDR. No LoRA and no bias. src: up, x; src 9 = gate.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_swiglu(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            struct ggml_tensor  * x);
+
+    // nightmare (dit/128): the same for a layer with a weight scale (a scaled fp8 file's: 1 or N values, or NULL) and an input
+    // scale against fp16 overflow: (x * x_scale @ w) / x_scale * weight_scale + the LoRAs (which the weight scale does not
+    // touch) + bias. op params: 6 = x_scale (0 reads as 1); src 9 = weight_scale.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * bias,
+            int                   n_lora,
+            struct ggml_tensor ** down,
+            struct ggml_tensor ** up,
+            const float         * scale,
+            struct ggml_tensor  * weight_scale,
+            float                 x_scale);
+
+    // nightmare (dit/160): the scale of an fp8 weight (one f32; a "scaled fp8" file's weight_scale) for a ggml_mul_mat_ex with
+    // an activation or heads, whose steps need the product itself; gate_scale: SWIGLU's second weight's. Returns a.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_set_weight_scale(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * gate_scale);
+
+    // nightmare (dit/164): a ggml_mul_mat_ex_heads without a norm gives its output times x_scale (V / 128, to fit f16). Returns a.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_set_out_scale(
+            struct ggml_tensor  * a,
+            float                 x_scale);
+
+    // nightmare (dit/161): a ggml_mul_mat_ex_heads with a norm then rotates neighbours (2j, 2j + 1), as ggml_qknorm_rope does
+    // (FLUX, Z-Image), not the split halves. Returns a.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_set_rope_pairs(
+            struct ggml_tensor  * a);
+
+    // nightmare (dit/122): the same linear as an attention projection, its output already [head_dim, M, N/head_dim] in the
+    // given type (F16 as flash attention wants K and V). With norm [head_dim] and theta, q or k also gets its RMS norm and
+    // rotary embedding, as ggml_qknorm_rope_half does them. op params: 4 = act, 5 = eps; src 2 = norm, 9 = theta.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ex_heads(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            int                   n_lora,
+            struct ggml_tensor ** down,
+            struct ggml_tensor ** up,
+            const float         * scale,
+            int64_t               head_dim,
+            struct ggml_tensor  * norm,
+            struct ggml_tensor  * theta,
+            float                 eps,
+            enum ggml_type        type);
 
     // Split ne[1] at split and apply x + x*scale + shift to each token range.
     // If scale1 and shift1 are NULL, scale0 and shift0 are used for both ranges.

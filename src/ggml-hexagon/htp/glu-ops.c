@@ -115,6 +115,78 @@ struct htp_glu_context {
     const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;   \
     const int    nc                    = gctx->nc;
 
+// nightmare (dit/118): MOSS-Image's activation as one pass, situ(g, v) = gc*tanh(g/gc) * sigmoid(g) * vc*tanh(v/vc).
+// The composed graph streamed eleven f32 [8192 x tokens] tensors through DDR (two CONTs for the gate/up split, four
+// SCALEs, two TANHs, a SIGMOID, two MULs: 2.9 s of a 15.1 s step at 1024^2 on the S25); this reads the fused up+gate
+// output once and writes the product once. tanh is taken as the unary TANH takes it, 2*sigmoid(2x) - 1, so
+// gc*tanh(g/gc) = 2gc*sigmoid(2g/gc) - gc, with the same guarded two-iteration sigmoid.
+static inline void hvx_situ_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1,
+                                   uint32_t n, float gate_cap, float value_cap) {
+    assert((unsigned long) dst  % 128 == 0);
+    assert((unsigned long) src0 % 128 == 0);
+    assert((unsigned long) src1 % 128 == 0);
+
+    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
+    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
+    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
+
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
+    const HVX_Vector g_in    = hvx_vec_splat_f32(2.0f / gate_cap);
+    const HVX_Vector g_out   = hvx_vec_splat_f32(2.0f * gate_cap);
+    const HVX_Vector g_off   = hvx_vec_splat_f32(gate_cap);
+    const HVX_Vector v_in    = hvx_vec_splat_f32(2.0f / value_cap);
+    const HVX_Vector v_out   = hvx_vec_splat_f32(2.0f * value_cap);
+    const HVX_Vector v_off   = hvx_vec_splat_f32(value_cap);
+
+#define NM_SITU_VEC(g, v)                                                                                            \
+    ({                                                                                                               \
+        HVX_Vector sg  = hvx_vec_fast_sigmoid_f32_guard((g), one, max_exp, min_exp);                                \
+        HVX_Vector tg  = hvx_vec_fast_sigmoid_f32_guard(hvx_vec_mul_f32_f32((g), g_in), one, max_exp, min_exp);      \
+        HVX_Vector tv  = hvx_vec_fast_sigmoid_f32_guard(hvx_vec_mul_f32_f32((v), v_in), one, max_exp, min_exp);      \
+        HVX_Vector a   = hvx_vec_sub_f32_f32(hvx_vec_mul_f32_f32(tg, g_out), g_off);                                 \
+        HVX_Vector b   = hvx_vec_sub_f32_f32(hvx_vec_mul_f32_f32(tv, v_out), v_off);                                 \
+        hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(a, sg), b);                                                          \
+    })
+
+    uint32_t i = 0;
+
+    _Pragma("unroll(2)")
+    for (; i < nvec; i++) {
+        vdst[i] = NM_SITU_VEC(vsrc0[i], vsrc1[i]);
+    }
+
+    if (nloe) {
+        HVX_Vector res = NM_SITU_VEC(vsrc0[i], vsrc1[i]);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+    }
+#undef NM_SITU_VEC
+}
+
+static void situ_f32(const float * restrict src0,
+                     const float * restrict src1,
+                     float * restrict dst,
+                     const uint32_t num_rows,
+                     const struct htp_glu_context * gctx) {
+    htp_glu_op_preamble;
+    const float gate_cap  = 4.0f;
+    const float value_cap = 25.0f;
+
+    for (uint32_t ib = 0; ib < num_rows; ib++) {
+        const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
+        const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
+        uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
+
+        hvx_situ_f32_aa(dst_ptr, src0_ptr, src1_ptr, nc, gate_cap, value_cap);
+    }
+}
+
+
 // swiglu(x) = x1 * sigmoid(x0)
 static void swiglu_f32(const float * restrict src0,
                                                  const float * restrict src1,
@@ -871,6 +943,11 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     const char *         op_type    = NULL;
 
     switch (octx->op) {
+        case HTP_OP_GLU_SITU:
+            compute_fn = situ_f32;
+            op_type    = "situ-f32";
+            break;
+
         case HTP_OP_GLU_SWIGLU:
             compute_fn = swiglu_f32;
             op_type    = "swiglu-f32";

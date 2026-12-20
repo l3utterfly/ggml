@@ -10343,7 +10343,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             // nightmare (dit/081): GGML_OPENCL_NO_QKNORM_ROPE=1 declines our fused Q/K norm + RoPE, so sd.cpp builds
             // RMS_NORM + MUL + ROPE and PR #28446's QKV preprocessing (which matches only that) can take them.
             static const bool no_qknorm_rope = getenv("GGML_OPENCL_NO_QKNORM_ROPE") != nullptr;
-            if (no_qknorm_rope) {
+            if (no_qknorm_rope || ggml_get_op_params_i32(op, 1) != 0) {
                 return false;
             }
             const ggml_tensor * src    = op->src[0];

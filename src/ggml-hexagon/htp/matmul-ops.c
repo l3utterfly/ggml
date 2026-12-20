@@ -26,6 +26,17 @@
 #include "matmul-ops.h"
 #include "htp-vtcm.h"
 
+// nightmare (dit/115): the INT8 HMX 2D matmul (matmul-w8a8.c)
+int hmx_w8a8_mm_2d_f32(struct htp_context * ctx, float * dst, const float * bias, uint32_t bias_stride,
+                       const float * act, dma_addr_t weight, int m, int k, int n, int act_stride,
+                       int weight_stride, int weight_type, int dst_stride, int dst_cols,
+                       const struct htp_mm_kernel_params * kparams, float output_scale, const float * channel_scales,
+                       int keep, uint32_t keep_tail,  // dit/166: op_params' KEEP_MODE and KEEP_TAIL
+                       const float * act1, int act1_stride, int k0);  // dit/167: the inputs from k0 on, NULL when act has them all
+
+// nightmare (dit/136): its pieces, for the fused op (hmx-mm-ex.h)
+#include "matmul-w8a8-ex.h"
+
 typedef struct {
     float        *dst;
     dma_addr_t    bias_addr;
@@ -3880,7 +3891,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     const bool segmented = octx->op == HTP_OP_MUL_MAT_SEGMENTED;
     const struct htp_tensor * segment = segmented ? octx->src[2] : NULL;
     const struct htp_tensor * bias = (!segmented && !kparams->scale_flags) ? src2 : NULL;
-    float output_scale = src0->type == HTP_TYPE_F8_E4M3 ? 256.0f : 1.0f;
+    float output_scale = src0->type == HTP_TYPE_F8_E4M3 && kparams->kernel_type != HTP_MM_KERNEL_HMX_W8A8_2D ? 256.0f : 1.0f;
     const float * channel_scales = NULL;
     if (kparams->scale_flags) {
         const int status = hmx_mm_apply_output_scales(octx, kparams, segmented ? 3 : 2,
@@ -3926,6 +3937,20 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     float       * dst_ptr = (float *) dst->data + m_start * dst_stride;
     // byte offset, act_stride is in activation elements (F16 or F32)
     const dma_addr_t act_addr = act->data + (size_t) m_start * act_stride * act_elem_size;
+
+    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D) {
+        if (act->type != HTP_TYPE_F32 || act_addr > UINT32_MAX || src2_addr > UINT32_MAX || htp_tensor_is_extended(segment)) {
+            return HTP_STATUS_INVAL_PARAMS;
+        }
+        const int r = hmx_w8a8_mm_2d_f32(
+            octx->ctx, dst_ptr, (const float *) (uintptr_t) src2_addr, src2_stride,
+            (const float *) (uintptr_t) act_addr, src0->data, m_rows, k, n, act_stride, src0->nb[1],
+            src0->type, dst_stride, dst->ne[0], kparams, output_scale, channel_scales,
+            octx->op_params[HTP_MM_W8A8_KEEP_MODE], (uint32_t) octx->op_params[HTP_MM_W8A8_KEEP_TAIL],
+            segment ? (const float *) (uintptr_t) (segment->data + (size_t) m_start * segment->nb[1]) : NULL,
+            segment ? segment->nb[1] / sizeof(float) : 0, segment ? act->ne[0] : 0);
+        return r == 0 ? HTP_STATUS_OK : HTP_STATUS_INTERNAL_ERR;
+    }
 
     int ret = -1;
     const int n_threads = kparams->n_threads;
@@ -4017,7 +4042,7 @@ int op_matmul(struct htp_ops_context * octx) {
 
 int op_matmul_segmented(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kp = (const struct htp_mm_kernel_params *) octx->kernel_params;
-    if (kp->kernel_type != HTP_MM_KERNEL_HMX_2D || !kp->n_hmx || !octx->src[2]) {
+    if ((kp->kernel_type != HTP_MM_KERNEL_HMX_2D && kp->kernel_type != HTP_MM_KERNEL_HMX_W8A8_2D) || !kp->n_hmx || !octx->src[2]) {
         return HTP_STATUS_INVAL_PARAMS;
     }
     return op_matmul_impl(octx);
@@ -4820,3 +4845,5 @@ static int op_matmul_nx_impl(struct htp_ops_context * octx) {
 int op_matmul_nx(struct htp_ops_context * octx) {
     return op_matmul_nx_impl(octx);
 }
+
+#include "hmx-mm-ex.h"  // nightmare (dit/120): op_matmul_ex, on the static helpers above

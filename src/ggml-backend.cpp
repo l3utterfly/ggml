@@ -573,6 +573,13 @@ void ggml_backend_synchronize(ggml_backend_t backend) {
     backend->iface.synchronize(backend);
 }
 
+enum ggml_status ggml_backend_get_status(ggml_backend_t backend) {
+    using status_fn = enum ggml_status (*)(ggml_backend_t);
+    auto * reg = backend && backend->device ? ggml_backend_dev_backend_reg(backend->device) : nullptr;
+    auto fn = reg ? reinterpret_cast<status_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_status")) : nullptr;
+    return fn ? fn(backend) : GGML_STATUS_SUCCESS;
+}
+
 ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
     GGML_ASSERT(backend->iface.graph_plan_create != NULL);
@@ -597,7 +604,7 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
     ggml_backend_synchronize(backend);
-    return err;
+    return err == GGML_STATUS_SUCCESS ? ggml_backend_get_status(backend) : err;
 }
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -2138,6 +2145,9 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
     ggml_backend_sched_synchronize(sched);
+    for (int i = 0; err == GGML_STATUS_SUCCESS && i < sched->n_backends; ++i) {
+        err = ggml_backend_get_status(sched->backends[i]);
+    }
     return err;
 }
 

@@ -38,6 +38,10 @@ static inline void hex_l2fetch_block(const void * addr, size_t size) {
 }
 
 #define HEX_L2_LINE_SIZE           128
+// DCCLEANINVA must also visit the second 64-byte half of each aligned
+// block. On v79 a 128-byte stride leaves stale data after DMA buffer reuse.
+// Keep the 128-byte alignment used by the queues and parallel flush workers.
+#define HEX_DCACHE_FLUSH_STRIDE    64
 #define HEX_L2_BLOCK_SIZE          (HEX_L2_LINE_SIZE * 4) // flush granularity (chunks per thread)
 #define HEX_L2_FLUSH_WQ_THRESHOLD  (4 * 1024)
 #define HEX_L2_FLUSH_ALL_THRESHOLD (4 * 1024 * 1024)
@@ -46,7 +50,7 @@ static inline void hex_l2flush(void * addr, size_t size) {
     if (size == 0) return;
     const uint32_t s = ((uint32_t) addr) & ~(HEX_L2_LINE_SIZE - 1);
     const uint32_t e = (((uint32_t) addr) + size + HEX_L2_LINE_SIZE - 1) & ~(HEX_L2_LINE_SIZE - 1);
-    for (uint32_t i = s; i < e; i += HEX_L2_LINE_SIZE) {
+    for (uint32_t i = s; i < e; i += HEX_DCACHE_FLUSH_STRIDE) {
         Q6_dccleaninva_A((void *) i);
     }
 }

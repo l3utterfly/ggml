@@ -35,6 +35,13 @@ static const int32_t hmx_transpose_scatter_offsets[32] __attribute__((aligned(VL
     22 * 128, 23 * 128, 24 * 128, 25 * 128, 26 * 128, 27 * 128, 28 * 128, 29 * 128, 30 * 128, 31 * 128,
 };
 
+// nightmare (dit/144): a vscatter is finished in the background, and the HMX does not wait for it: a tile read too early still holds
+// what was there before. This returns when every scatter of this thread has landed; `at` is any vector of the tiles it wrote.
+static inline void nm_scatter_land(const void * at) {
+    asm volatile("vmem(%0+#0):scatter_release\n" : : "r"(at) : "memory");
+    (void) *(const volatile HVX_Vector *) at;
+}
+
 // Scatter row-major FP16 data (in VTCM scratch) into transposed [K][N] tiles.
 // vtcm_src: [n_cols][src_stride] row-major fp16 (only first k elements per row are used)
 // vtcm_dst: [n_col_tiles][n_k_tiles][HMX_FP16_TILE_N_ELMS] tile-major interleaved fp16
@@ -148,6 +155,7 @@ static inline void hmx_interleave_rows_to_tiles(__fp16 * restrict vtcm_dst,
             }
         }
     }
+    nm_scatter_land(vtcm_dst + (size_t) (start_row / HMX_FP16_TILE_N_ROWS) * n_k_tiles * HMX_FP16_TILE_N_ELMS);
 }
 
 // Interleave row-major FP16 data into column-major tile format.
@@ -226,5 +234,72 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
 
 #define HMX_CLRACC_F16() \
     "mxclracc.hf\n"
+
+// nightmare (dit/115): the fixed-point INT HMX macros and helpers below are from llama.cpp
+// ggml/src/ggml-hexagon/htp/hmx-utils.h at commit 6790357d4f (MIT, Copyright (c) 2023-2026 The ggml authors).
+// --- Fixed-point INT HMX inline asm macros and helpers (v73+) ---
+
+#define HMX_CLRACC_INT() \
+    "mxclracc\n"
+
+#define HMX_SWAPACC() \
+    "mxswapacc\n"
+
+#define HMX_LOAD_MPY_DEEP_U8_S8_SM(act, act_rt, wt, wt_rt)  \
+    "{\n"                                                   \
+    "    activation.ub = mxmem(" act ", " act_rt "):deep\n" \
+    "    weight.b = mxmem(" wt ", " wt_rt ")\n"             \
+    "}\n"
+
+#define HMX_LOAD_MPY_DEEP_U8_S8_SM_64C(act, act_rt, wt, wt_rt) \
+    "{\n"                                                      \
+    "    activation.ub = mxmem(" act ", " act_rt "):deep\n"    \
+    "    weight.b = mxmem(" wt ", " wt_rt "):deep\n"           \
+    "}\n"
+
+#define HMX_LOAD_MPY_DEEP_U8_S8_CM(act, act_rt, wt, wt_rt)     \
+    "{\n"                                                      \
+    "    activation.ub = mxmem(" act ", " act_rt "):deep:cm\n" \
+    "    weight.b = mxmem(" wt ", " wt_rt ")\n"                \
+    "}\n"
+
+#define HMX_LOAD_MPY_DEEP_U8_S8_CM_64C(act, act_rt, wt, wt_rt) \
+    "{\n"                                                      \
+    "    activation.ub = mxmem(" act ", " act_rt "):deep:cm\n" \
+    "    weight.b = mxmem(" wt ", " wt_rt "):deep\n"           \
+    "}\n"
+
+#define HMX_CVT_UB_ACC(ctrl) \
+    "cvt.ub = acc(" ctrl ")\n"
+
+#define HMX_CVT_UH_ACC_2X1(ctrl) \
+    "cvt.uh = acc(" ctrl "):2x1\n"
+
+#define HMX_STORE_CVT_SM(out, range) \
+    "mxmem(" out ", " range ") = cvt\n"
+
+#define HMX_STORE_CVT_CM(out, range) \
+    "mxmem(" out ", " range "):cm = cvt\n"
+
+static inline uint32_t hmx_act_sm_range(uint32_t n_tiles) {
+    return 2048u * n_tiles - 1u;
+}
+
+static inline uint32_t hmx_out_cm_range(void) {
+    return 0x3Fu << 5;
+}
+
+static inline uint32_t hmx_wt_b_range(uint32_t n_bytes) {
+    return ((n_bytes - 128u) & ~127u) | 0x7Fu;
+}
+
+static inline uint32_t hmx_cvt_ctrl(uint32_t bank, uint32_t frac_only, uint32_t sat_mode, uint32_t retain_acc) {
+    return (1u << 15) | ((frac_only & 1u) << 14) | ((bank & 3u) << 12) | ((sat_mode & 1u) << 1) | (retain_acc & 1u);
+}
+
+static inline void hmx_load_bias_bank(const void * addr, uint32_t bank) {
+    uint32_t rs = ((uint32_t) (uintptr_t) addr & ~255u) | (bank & 3u);
+    asm volatile("bias = mxmem2(%0)\n" :: "r"(rs) : "memory");
+}
 
 #endif // HMX_UTILS_H

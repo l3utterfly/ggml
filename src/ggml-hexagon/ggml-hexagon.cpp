@@ -35,6 +35,12 @@
 #    include <sal.h>
 #else
 #    include <semaphore.h>
+#    include <fcntl.h>
+#    include <sys/mman.h>
+#    include <sys/stat.h>
+#    if defined(__ANDROID__)
+#        include <sys/system_properties.h>
+#    endif
 #    include <unistd.h>
 #endif
 
@@ -135,6 +141,10 @@ size_t opt_mbuf_dyn    = 1ul * 1024 * 1024 * 1024; // max dynamic (compute) buff
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
+int    opt_w8a8_fwht = 1; // 0 off, 1 Q8/FP8, 2 all supported weight types
+int    opt_w8a8_keep = 1;
+thread_local int  htp_hmx_probe = 0;
+thread_local int htp_hmx_routed = false;
 int    opt_mm_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
 int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
 int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
@@ -166,6 +176,12 @@ static const char * status_to_str(uint32_t status) {
             return "INVAL-PARAMS";
         case HTP_STATUS_VTCM_TOO_SMALL:
             return "VTCM-TOO-SMALL";
+        case HTP_STATUS_MMAP_FAILED:
+            return "MMAP-FAILED";
+        case HTP_STATUS_VTCM_ACQUIRE:
+            return "VTCM-ACQUIRE";
+        case HTP_STATUS_HMX_LOCK:
+            return "HMX-LOCK";
         case HTP_STATUS_INTERNAL_ERR:
             return "INTERNAL-ERROR";
         default:
@@ -328,6 +344,16 @@ struct ggml_hexagon_session {
 
     uint32_t n_threads   = 0;
     uint32_t n_hvx       = 0;
+    bool w8a8 = false;
+    bool i8only = false;
+    bool lora_active = false;
+    bool lora_merged = false;
+    bool dit_configured = false;
+    bool disable_hmx = false;
+    bool fp16_passed = false;
+    bool int8_passed = false;
+    std::atomic<unsigned> fp8_unreused{0};
+    std::once_flag int8_selftest_once;
     std::once_flag hmx_selftest_once;
     uint32_t n_hmx       = 0;
     uint64_t vtcm_size   = 0;
@@ -337,6 +363,18 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_req_seq{0};
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+    // A host map failure belongs to this graph only. Unlike a DSP error
+    // it must not poison subsequent work on the same queue.
+    std::atomic<bool> graph_map_refused{false};
+    std::atomic<int>      queue_error{0};
+    std::atomic<bool>     closing{false};
+    uint32_t              unmap_failures = 0;
+
+    void fail_queue(int error) {
+        queue_error.store(error ? error : -1);
+        last_error.store(HTP_STATUS_INTERNAL_ERR);
+    }
+
 
     uint64_t                cached_uid = 0;
     std::vector<htp_opnode> cached_nodes;
@@ -366,7 +404,7 @@ struct ggml_hexagon_session {
     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
 
     void enqueue_mdev_group();
-    void enqueue_op(const htp_opnode & node);
+    bool enqueue_op(const htp_opnode & node);
     void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
     void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
     void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
@@ -394,11 +432,52 @@ struct ggml_hexagon_session {
     }
 };
 
+bool htp_session_w8a8(const ggml_hexagon_session * sess) {
+    return htp_hmx_probe ? htp_hmx_probe == 8 : sess->w8a8;
+}
+bool htp_session_i8only(const ggml_hexagon_session * sess) {
+    return htp_hmx_probe ? htp_hmx_probe == 8 : sess->i8only;
+}
+bool htp_session_lora_active(const ggml_hexagon_session * sess) {
+    const char * env = getenv("GGML_HEXAGON_LORA_ACTIVE");
+    return sess->lora_active || (env && atoi(env));
+}
+
 const char * htp_session_name(const struct ggml_hexagon_session * sess) { return sess->c_name(); }
 size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { return sess->vtcm_size; }
 uint32_t     htp_session_n_threads(const struct ggml_hexagon_session * sess) { return sess->n_threads; }
-uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return sess->n_hmx; }
+uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return !htp_hmx_probe && sess->disable_hmx ? 0 : sess->n_hmx; }
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess) { return sess->mdev.count; }
+
+// Nightmare Mobile dit/166,168,170. Reuse the FP8 allocation for W8A8 tiles.
+// Only a file-backed, unmodified upload can do this: retain a demand-paged
+// reference for readback and for a later node which needs the FP8 layout.
+static constexpr unsigned HTP_FP8_MAX_UNREUSED = 16;
+
+struct htp_fp8_cache {
+    std::shared_ptr<const uint8_t> source;
+    std::vector<uint8_t> kept;  // one entry per 32 output columns
+    bool fetched = false;
+    bool fwht = false;
+};
+
+static size_t htp_fp8_tail(const ggml_tensor * w) {
+    if (!opt_w8a8_keep || w->type != GGML_TYPE_F8_E4M3 || !htp_is_tiled_weight_tensor(w) ||
+        w->ne[0] % 64 || w->ne[1] % 32 || w->ne[0] > INT32_MAX) {
+        return 0;
+    }
+    return (w->ne[1] / 32) * (size_t) htp_mm_w8a8_keep_tail_bytes((uint32_t) w->ne[0]);
+}
+
+static bool ggml_backend_buffer_is_hexagon(const struct ggml_backend_buffer * b);
+
+static htp_fp8_cache * htp_fp8_source(const ggml_tensor * t) {
+    if (!t || t->type != GGML_TYPE_F8_E4M3) return nullptr;
+    const auto * w = t->view_src ? t->view_src : t;
+    if (!w->buffer || !ggml_backend_buffer_is_hexagon(w->buffer)) return nullptr;
+    const auto * extra = static_cast<const htp_tensor_extra *>(w->extra);
+    return extra ? extra->fp8.get() : nullptr;
+}
 
 // ** backend buffers
 
@@ -437,6 +516,7 @@ struct ggml_backend_hexagon_buffer_type_context {
 };
 
 struct ggml_hexagon_rpcmem_block {
+    uint32_t  serial = 0;
     uint8_t * base = nullptr;
     int       fd   = -1;
     size_t    size = 0;
@@ -454,6 +534,13 @@ struct ggml_hexagon_rpcmem_block {
             rpcmem_free(base);
             throw std::runtime_error("ggml-hex: rpcmem_to_fd failed");
         }
+        // Detect stale fd reuse by reading this page through the DSP mapping before a batch.
+        static std::atomic<uint32_t> next_serial{0};
+        do {
+            serial = ++next_serial;
+        } while (serial == HTP_GUARD_NO_MAGIC || serial == HTP_GUARD_WRONG_SIZE);
+        const uint32_t guard[] = {HTP_GUARD_MAGIC, serial};
+        memcpy(base + size - HTP_GUARD_BYTES, guard, sizeof(guard));
         this->size = size;
         const size_t live = opt_trace ? trace_rpcmem_bytes.fetch_add(size) + size : 0;
         HEX_TRACE("rpcmem-alloc.end fd=%d bytes=%zu live_bytes=%zu\n", fd, size, live);
@@ -492,7 +579,13 @@ struct ggml_hexagon_shared_buffer {
         fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : (extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED);
 
         HEX_TRACE("rpcmem-map.begin session=%s fd=%d bytes=%zu\n", c_name(), fd(), size());
-        int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
+        // Firmware limit injection for failure-path tests (Nightmare dit/181).
+        static const size_t refuse_mb = [] {
+            const char * value = getenv("NM_MAP_REFUSE_MB");
+            return value ? strtoul(value, nullptr, 10) : 0ul;
+        }();
+        const int err = refuse_mb && size() && ((size() - 1) >> 20) >= refuse_mb
+                ? 0x39 : fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
         HEX_TRACE("rpcmem-map.end session=%s fd=%d status=%d\n", c_name(), fd(), err);
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
@@ -511,11 +604,13 @@ struct ggml_hexagon_shared_buffer {
 
         if (!this->pinned && mem) {
             // HTP might still hold a reference, tell it drop it
-            htp_iface_munmap(sess->handle, fd());
+            const int err = htp_iface_munmap(sess->handle, fd());
+            if (err) GGML_LOG_WARN("ggml-hex: DSP unmap failed for fd %d serial %u (0x%x)\n", fd(), mem->serial, err);
         }
 
         if (mem) {
-            fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
+            const int err = fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
+            if (err) GGML_LOG_WARN("ggml-hex: host unmap failed for fd %d serial %u (0x%x)\n", fd(), mem->serial, err);
         }
 
         HEX_VERBOSE("ggml-hex: %s unmapped buffer: base %p size %zu fd %d\n", sess->c_name(),
@@ -570,11 +665,20 @@ struct ggml_hexagon_shared_buffer {
         this->extended = other.extended;
     }
 
-    ~ggml_hexagon_shared_buffer() {
-        free();
+    void release_tensor_metadata() {
         for (auto * extra : tensor_extra) {
+            if (extra->fp8 && !extra->fp8->kept.empty() && !extra->fp8->fetched &&
+                sess->fp8_unreused.fetch_add(1) + 1 == HTP_FP8_MAX_UNREUSED) {
+                GGML_LOG_INFO("ggml-hex: %s disabling new INT8 tile stores for streamed weights\n", sess->c_name());
+            }
             delete extra;
         }
+        tensor_extra.clear();
+    }
+
+    ~ggml_hexagon_shared_buffer() {
+        free();
+        release_tensor_metadata();
     }
 };
 
@@ -633,7 +737,7 @@ inline void ggml_hexagon_session::free_fence(void * ptr, uint32_t n_slots) {
 }
 
 inline ggml_tensor ggml_hexagon_session::make_fence_tensor(const volatile void * slot, uint32_t n_slots) const {
-    static htp_tensor_extra fence_extra { {}, 0, HTP_TENSOR_FENCE };
+    static htp_tensor_extra fence_extra { {}, 0, HTP_TENSOR_FENCE, {}, false };
 
     ggml_tensor t {};
     t.buffer = &this->fence_buf->backend_buffer;
@@ -671,6 +775,7 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
                 tensor->name, (void *) sbuf->base(), tensor->data, ggml_nbytes(tensor));
 
     auto extra = new htp_tensor_extra();
+    extra->fp8_reserved = sess->w8a8 && htp_fp8_tail(tensor) != 0 && !ggml_backend_buffer_is_host(buffer);
     sbuf->tensor_extra.push_back(extra);
 
     tensor->extra = extra;
@@ -678,11 +783,79 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
     return GGML_STATUS_SUCCESS;
 }
 
+// Registered by the SD loader only when bytes in the file equal this entire tensor.
+// Source lifetime is independent of the loader, including after unlink or rename.
+static bool ggml_backend_hexagon_set_fp8_source(ggml_tensor * w, const char * path, uint64_t offset) {
+#ifdef _WIN32
+    GGML_UNUSED(w); GGML_UNUSED(path); GGML_UNUSED(offset);
+    return false;
+#else
+    if (!w || w->view_src || !w->buffer || !ggml_backend_buffer_is_hexagon(w->buffer)) return false;
+    auto * extra = static_cast<htp_tensor_extra *>(w->extra);
+    if (!extra || !extra->fp8_reserved || !(extra->flags & HTP_TENSOR_WEIGHT) ||
+        !(extra->flags & HTP_TENSOR_TILED) || extra->fp8 || !path || !htp_fp8_tail(w)) return false;
+    auto * sess = static_cast<ggml_hexagon_shared_buffer *>(w->buffer->context)->sess;
+    if (!sess->w8a8 || sess->lora_merged || sess->fp8_unreused >= HTP_FP8_MAX_UNREUSED) return false;
+    const size_t bytes = ggml_nbytes(w);
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || offset > INT64_MAX || bytes > SIZE_MAX - (size_t) page) return false;
+    const size_t skip = offset % (size_t) page;
+    const size_t size = bytes + skip;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    void * mapping = MAP_FAILED;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        offset <= (uint64_t) st.st_size && bytes <= (uint64_t) st.st_size - offset) {
+        mapping = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, offset - skip);
+    }
+    close(fd);
+    if (mapping == MAP_FAILED) return false;
+    std::shared_ptr<const uint8_t> source(static_cast<const uint8_t *>(mapping) + skip,
+        [mapping, size](const uint8_t *) { munmap(mapping, size); });
+    extra->fp8 = std::make_shared<htp_fp8_cache>();
+    extra->fp8->source = std::move(source);
+    return true;
+#endif
+}
+
+static void htp_fp8_restore(const ggml_tensor * w) {
+    auto * extra = static_cast<htp_tensor_extra *>(w->extra);
+    if (!extra->fp8->kept.empty()) {
+        htp_repack_tensor_tiled(const_cast<ggml_tensor *>(w), extra->fp8->source.get(), ggml_nbytes(w));
+    }
+    extra->fp8.reset();
+}
+
+static void htp_fp8_overwrite(ggml_tensor * tensor, const void * data, size_t offset, size_t size,
+                              size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    auto * w = tensor->view_src ? tensor->view_src : tensor;
+    auto * extra = static_cast<htp_tensor_extra *>(w->extra);
+    const size_t bytes = ggml_nbytes(w);
+    if (n_copies == 1 && size == bytes) {
+        htp_repack_tensor_tiled(w, data, bytes);
+    } else {
+        // A partial update must preserve the other columns, even if some are INT8.
+        const auto * raw = extra->fp8->source.get();
+        std::vector<uint8_t> updated(raw, raw + bytes);
+        for (size_t i = 0; i < n_copies; ++i) {
+            memcpy(updated.data() + tensor->view_offs + offset + i * stride_tensor,
+                   static_cast<const uint8_t *>(data) + i * stride_data, size);
+        }
+        htp_repack_tensor_tiled(w, updated.data(), bytes);
+    }
+    extra->fp8.reset();
+}
+
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                    ggml_tensor *         tensor,
                                                    const void *          data,
                                                    size_t                offset,
                                                    size_t                size) {
+    if (htp_fp8_source(tensor)) {
+        htp_fp8_overwrite(tensor, data, offset, size, 1, size, size);
+        return;
+    }
     auto extra = (htp_tensor_extra *)           tensor->extra;
     auto sbuf  = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess  = sbuf->sess;
@@ -735,6 +908,10 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                    void *                data,
                                                    size_t                offset,
                                                    size_t                size) {
+    if (const auto * fp8 = htp_fp8_source(tensor)) {
+        memcpy(data, fp8->source.get() + tensor->view_offs + offset, size);
+        return;
+    }
     auto extra = (htp_tensor_extra *)           tensor->extra;
     auto sbuf  = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess  = sbuf->sess;
@@ -754,7 +931,6 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
     htp_unpack_tensor_tiled(data, tensor, offset, size);
 }
 
-static bool ggml_backend_buffer_is_hexagon(const struct ggml_backend_buffer * b);
 
 // Both buffers are host-mapped shared memory, so a plain tensor needs one memcpy
 // instead of the generic path's copy through a temporary host buffer. The graph
@@ -787,6 +963,10 @@ static void ggml_backend_hexagon_buffer_set_tensor_2d(ggml_backend_buffer_t buff
                                                           size_t                n_copies,
                                                           size_t                stride_tensor,
                                                           size_t                stride_data) {
+    if (htp_fp8_source(tensor)) {
+        htp_fp8_overwrite(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
     auto extra = (htp_tensor_extra *)           tensor->extra;
     auto sbuf  = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess  = sbuf->sess;
@@ -843,6 +1023,13 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
                                                       size_t                n_copies,
                                                       size_t                stride_tensor,
                                                       size_t                stride_data) {
+    if (const auto * fp8 = htp_fp8_source(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            memcpy(static_cast<uint8_t *>(data) + i * stride_data,
+                   fp8->source.get() + tensor->view_offs + offset + i * stride_tensor, size);
+        }
+        return;
+    }
     auto extra = (htp_tensor_extra *)           tensor->extra;
     auto sbuf  = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess  = sbuf->sess;
@@ -884,7 +1071,16 @@ static void ggml_backend_hexagon_buffer_clear(ggml_backend_buffer_t buffer, uint
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
     HEX_VERBOSE("ggml-hex: %s clear-buff base %p size %zu\n", sess->c_name(), (void *) sbuf->base(), sbuf->size());
-    memset(sbuf->base(), value, sbuf->size());
+    for (auto * extra : sbuf->tensor_extra) extra->fp8.reset();
+    memset(sbuf->base(), value, buffer->size);
+}
+
+static void ggml_backend_hexagon_buffer_reset(ggml_backend_buffer_t buffer) {
+    // A recycled weight allocation retains its fd, but its layout metadata and
+    // file mappings belong to the previous tensors.
+    if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        static_cast<ggml_hexagon_shared_buffer *>(buffer->context)->release_tensor_metadata();
+    }
 }
 
 static ggml_backend_buffer_i ggml_backend_hexagon_buffer_interface = {
@@ -898,7 +1094,7 @@ static ggml_backend_buffer_i ggml_backend_hexagon_buffer_interface = {
     /* .get_tensor_2d   = */ ggml_backend_hexagon_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ ggml_backend_hexagon_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_hexagon_buffer_clear,
-    /* .reset           = */ NULL,
+    /* .reset           = */ ggml_backend_hexagon_buffer_reset,
 };
 
 // ** backend buffer type
@@ -932,7 +1128,7 @@ static ggml_backend_buffer_i ggml_backend_hexagon_host_buffer_interface = {
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ ggml_backend_hexagon_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_hexagon_buffer_clear,
-    /* .reset           = */ NULL,
+    /* .reset           = */ ggml_backend_hexagon_buffer_reset,
 };
 
 // ** backend buffer type
@@ -992,7 +1188,9 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         int64_t ne2 = t->ne[2];
         int64_t ne3 = t->ne[3];
         size_t tiled_size = htp_tiled_row_size(t->type, ne0) * ne1 * ne2 * ne3;
-        return std::max(tiled_size, ggml_nbytes(t));
+        const auto * device = static_cast<ggml_backend_hexagon_buffer_type_context *>(buft->context)->dev_ctx;
+        const size_t tail = !device->sess || device->sess->w8a8 ? htp_fp8_tail(t) : 0;
+        return std::max(tiled_size, ggml_nbytes(t)) + tail;
     }
     return ggml_nbytes(t);
 }
@@ -1339,6 +1537,8 @@ struct ggml_hexagon_opbatch {
         b.fd    = sbuf->fd();
         b.size  = sbuf->size();
         b.flags = sbuf->extended ? HTP_BUF_EXTENDED : 0;
+        b.serial = sbuf->mem->serial;
+        b.observed = 0;
 
         if (!sbuf->extended) {
             b_vmem += b.size;
@@ -1352,6 +1552,9 @@ struct ggml_hexagon_opbatch {
     static void init_tensor_shape(htp_tensor & h, const ggml_tensor * t) {
         auto extra = (htp_tensor_extra *) t->extra;
 
+        if (htp_is_tile_slice(t) && t->view_src->extra) {
+            extra->flags |= static_cast<htp_tensor_extra *>(t->view_src->extra)->flags & (HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);
+        }
         h.type  = t->type;
         h.ne[0] = t->ne[0];
         h.ne[1] = t->ne[1];
@@ -1509,6 +1712,92 @@ struct ggml_hexagon_opbatch {
         sync_op_desc(n);
     }
 
+    // Called after fusion. Earlier batches run before this one, so later
+    // operations may fetch tiles a preceding descriptor has ordered stored.
+    bool plan_fp8(const htp_opnode & node, htp_op_desc & op, bool store) {
+        const bool ex = op.opcode == HTP_OP_MUL_MAT_EX;
+        const bool mm = ex || op.opcode == HTP_OP_MUL_MAT || op.opcode == HTP_OP_MUL_MAT_ADD ||
+                        op.opcode == HTP_OP_MUL_MAT_SEGMENTED;
+        const auto * kp = mm ? node.kparams<htp_mm_kernel_params>() : nullptr;
+        const bool int8 = mm && kp->kernel_type == HTP_MM_KERNEL_HMX_W8A8_2D;
+        const bool fwht = int8 && (kp->n_prefetch & HTP_MM_W8A8_FLAG_FWHT);
+        const size_t gate = ex && op.params[4] == GGML_MUL_MAT_EX_SWIGLU ? 9 : 0;
+        struct range {
+            htp_fp8_cache * cache;
+            size_t first, count, total, tail;
+            int mode;
+        } spans[2]{};
+        if (int8) op.params[HTP_MM_W8A8_KEEP_MODE] = 0;
+        const auto & inputs = node.get_inputs();
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto * t = inputs[i];
+            auto * cache = htp_fp8_source(t);
+            if (!cache) continue;
+            if (!int8 || (i != 0 && i != gate) || (t->view_src && !htp_is_tile_slice(t))) {
+                if (!cache->kept.empty()) return false;
+                continue;
+            }
+            const auto * w = t->view_src ? t->view_src : t;
+            auto & span = spans[i != 0];
+            span.cache = cache;
+            span.first = t->view_offs / (32 * w->nb[1]);
+            span.count = (size_t) t->ne[1] / 32;
+            span.total = (size_t) w->ne[1] / 32;
+            const size_t row = htp_mm_w8a8_keep_tail_bytes((uint32_t) w->ne[0]);
+            span.tail = (ggml_nbytes(w) + span.first * row - t->view_offs) / 128;
+            size_t have = 0;
+            if (!cache->kept.empty()) {
+                if (cache->fwht != fwht || cache->kept.size() != span.total) return false;
+                const auto first = cache->kept.begin() + span.first;
+                have = std::count(first, first + span.count, uint8_t(1));
+                if (have && have != span.count) return false;
+            }
+            span.mode = have ? HTP_MM_W8A8_KEEP_FETCH : store ? HTP_MM_W8A8_KEEP_STORE : 0;
+        }
+        if (gate && spans[0].mode != spans[1].mode) {
+            return spans[0].mode != HTP_MM_W8A8_KEEP_FETCH && spans[1].mode != HTP_MM_W8A8_KEEP_FETCH;
+        }
+        if (!spans[0].mode) return true;
+        for (unsigned s = 0; s < (gate ? 2u : 1u); ++s) {
+            auto & span = spans[s];
+            if (span.mode == HTP_MM_W8A8_KEEP_STORE) {
+                span.cache->fwht = fwht;
+                span.cache->kept.resize(span.total, 0);
+                std::fill_n(span.cache->kept.begin() + span.first, span.count, uint8_t(1));
+            } else {
+                span.cache->fetched = true;
+            }
+            op.params[HTP_MM_W8A8_KEEP_TAIL + s] = (int32_t) span.tail;
+        }
+        op.params[HTP_MM_W8A8_KEEP_MODE] = spans[0].mode;
+        HEX_TRACE("session=%s fp8-cache %s %s columns %zu+%zu\n", sess->c_name(),
+                    spans[0].mode == HTP_MM_W8A8_KEEP_FETCH ? "fetch" : "store", inputs[0]->name,
+                    spans[0].first * 32, spans[0].count * 32);
+        return true;
+    }
+
+    void keep_weights() {
+        if (!opt_w8a8_keep || htp_hmx_probe) return;
+        const char * allowed = getenv("GGML_HEXAGON_W8A8_STORE");
+        const bool store = sess->w8a8 && !sess->lora_merged && (!allowed || atoi(allowed)) &&
+                           sess->fp8_unreused < HTP_FP8_MAX_UNREUSED;
+        for (unsigned i = 0; i < n_ops; ++i) {
+            if (plan_fp8(ops[i], h_ops[i], store)) continue;
+
+            // Mixed consumers, partial overlap or mismatched gate halves.
+            // Never submit a graph interpreting cached INT8 bytes as FP8.
+            sess->flush_pending();
+            if (sess->last_error != HTP_STATUS_OK) return;
+            for (unsigned j = 0; j < n_ops; ++j) {
+                memcpy(h_ops[j].params, ops[j].params, sizeof(h_ops[j].params));
+                for (const auto * src : ops[j].get_inputs()) {
+                    if (htp_fp8_source(src)) htp_fp8_restore(src->view_src ? src->view_src : src);
+                }
+            }
+            return;
+        }
+    }
+
     void sort_buffers() {
         if (n_bufs <= 1) return;
 
@@ -1634,6 +1923,7 @@ struct ggml_hexagon_opqueue {
         req.n_bufs    = op_batch->n_bufs;
         req.n_tensors = op_batch->n_tens;
         req.n_ops     = op_batch->n_ops;
+        req.n_threads = shm_buf->sess->n_threads;
 
         if (opt_profile) {
             op_cache[slot].assign(op_batch->ops.begin(), op_batch->ops.begin() + req.n_ops);
@@ -1715,7 +2005,17 @@ struct ggml_hexagon_opqueue {
         uint8_t * m_ptr = (uint8_t*) dbuf.ptr;
         uint8_t * p_ptr = m_ptr + (b_size + t_size + o_size);
 
-        if (rsp.n_ops > 0 && opt_profile) {
+        if (rsp.status == HTP_STATUS_MMAP_FAILED) {
+            const auto * bufs = reinterpret_cast<const htp_buf_desc *>(m_ptr);
+            for (uint32_t i = 0; i < rsp.n_bufs; ++i) {
+                if (bufs[i].serial && bufs[i].serial != bufs[i].observed) {
+                    GGML_LOG_ERROR("ggml-hex: fd %u mapping expected serial %u, DSP read %u or could not map it\n",
+                                   bufs[i].fd, bufs[i].serial, bufs[i].observed);
+                    break;
+                }
+            }
+        }
+        if (rsp.status == HTP_STATUS_OK && rsp.n_ops > 0 && opt_profile) {
             auto & ops = op_cache[slot];
             GGML_ASSERT(rsp.n_ops <= ops.size());
 
@@ -1767,7 +2067,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
         }
     }
 
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     while (this->batch_rsp_seq < this->batch_req_seq) {
+        if (queue_error.load()) return;
         struct htp_opbatch_rsp rsp;
         uint32_t               rsp_size;
         uint32_t               flags;
@@ -1780,20 +2082,34 @@ void ggml_hexagon_session::flush_pending(bool all) {
 
         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
-            continue;
+            if (std::chrono::steady_clock::now() < deadline) continue;
+            GGML_LOG_ERROR("ggml-hex: %s no batch response for two minutes\n", c_name());
+            fail_queue(err);
+            return;
         }
-
-        if (err != 0) {
-            GGML_ABORT("ggml-hex: dspqueue_read failed: 0x%08x\n", (unsigned) err);
+        if (err != 0 || rsp_size != sizeof(rsp) || n_dbufs != 1 || rsp.seq != this->batch_rsp_seq + 1) {
+            GGML_LOG_ERROR("ggml-hex: %s failed to receive a valid batch response (0x%x)\n", c_name(), err);
+            fail_queue(err);
+            return;
         }
-
-        // Basic sanity checks
-        if (rsp_size != sizeof(rsp) || n_dbufs != 1) {
-            GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        if (rsp.n_unmap_err > unmap_failures) {
+            unmap_failures = rsp.n_unmap_err;
+            GGML_LOG_WARN("ggml-hex: %u DSP unmap failures, last 0x%x\n", unmap_failures, rsp.last_unmap_err);
         }
 
         if (rsp.status > HTP_STATUS_OK) {
             GGML_LOG_ERROR("ggml-hex: %s dspcall : dsp-rsp %s\n", this->c_name(), status_to_str(rsp.status));
+            // nightmare dit/105: what the DSP used to abort() on, with its numbers
+            const uint32_t hi = (uint32_t) (rsp.cycles_start >> 32), lo = (uint32_t) rsp.cycles_start;
+            if (rsp.status == HTP_STATUS_MMAP_FAILED) {
+                GGML_LOG_ERROR("ggml-hex: %s a %u MB buffer would not map on the DSP (batch of %u buffers, max-bufs %zu, max-vmem %zu MB)\n",
+                               this->c_name(), hi, lo, (size_t) HTP_OP_MAX_BUFS, this->max_vmem >> 20);
+            } else if (rsp.status == HTP_STATUS_VTCM_ACQUIRE) {
+                GGML_LOG_ERROR("ggml-hex: %s VTCM acquire failed: 0x%08x (vtcm %u KB)\n", this->c_name(), hi, lo);
+            } else if (rsp.status == HTP_STATUS_HMX_LOCK) {
+                GGML_LOG_ERROR("ggml-hex: %s HMX lock failed: 0x%08x (HMX power rc 0x%08x)\n", this->c_name(), hi, lo);
+            }
             this->last_error = rsp.status;
             for (auto & sub : this->mdev.sessions) {
                 sub->last_error = rsp.status;
@@ -1802,7 +2118,6 @@ void ggml_hexagon_session::flush_pending(bool all) {
 
         op_queue->pop(rsp, dbuf);
 
-        GGML_ASSERT(rsp.seq == this->batch_rsp_seq + 1);
         this->batch_rsp_seq = rsp.seq;
         HEX_TRACE("batch-complete session=%s seq=%llu ops=%u status=%s\n", c_name(),
                   (unsigned long long) rsp.seq, rsp.n_ops, status_to_str(rsp.status));
@@ -1823,8 +2138,11 @@ void ggml_hexagon_session::start_batch() {
 }
 
 void ggml_hexagon_session::flush_batch(size_t min_ops) {
+    if (last_error > HTP_STATUS_OK || queue_error) { op_batch->reset(); return; }
     if (op_batch->n_ops < min_ops) { return; }
 
+    op_batch->keep_weights();
+    if (last_error != HTP_STATUS_OK) { op_batch->reset(); return; }
     op_batch->sort_buffers();
 
     htp_opbatch_req req {};
@@ -1838,7 +2156,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     if (!op_queue->push(req, dbuf, op_batch, seq)) {
         flush_pending(false);
-        op_queue->push(req, dbuf, op_batch, seq);
+        if (queue_error || !op_queue->push(req, dbuf, op_batch, seq)) { fail_queue(-1); return; }
     }
 
     for (auto & sub : this->mdev.sessions) {
@@ -1850,14 +2168,20 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
         if (!sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq)) {
             sub->flush_pending(false);
-            sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq);
+            if (sub->queue_error || !sub->op_queue->push(sub_req, sub_dbuf, op_batch, seq)) {
+                fail_queue(-1);
+                return;
+            }
         }
 
         HEX_VERBOSE("ggml-hex: %s queue-opbatch: %p size %u\n", sub->c_name(), sub_dbuf.ptr, sub_dbuf.size);
 
         int err = dspqueue_write(sub->queue, 0, 1, &sub_dbuf, sizeof(sub_req), (const uint8_t*) &sub_req, DSPQUEUE_TIMEOUT);
         if (err != 0) {
-            GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", sub->c_name(), (unsigned) err);
+            GGML_LOG_ERROR("ggml-hex: %s dspqueue_write failed: 0x%08x\n", sub->c_name(), (unsigned) err);
+            sub->fail_queue(err);
+            fail_queue(err);
+            return;
         }
     }
 
@@ -1865,49 +2189,54 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
 
     int err = dspqueue_write(this->queue, 0, 1, &dbuf, sizeof(req), (const uint8_t*) &req, DSPQUEUE_TIMEOUT);
     if (err != 0) {
-        GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
+        GGML_LOG_ERROR("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
+        fail_queue(err);
+        return;
     }
 
     HEX_TRACE("batch-submit.end session=%s seq=%llu\n", c_name(), (unsigned long long) seq);
     op_batch->reset();
 }
 
-void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
-    auto clone_tensor_buffer = [this](const ggml_tensor * t) {
-        auto sbuf = this->mmap_tensor(t);
-        if (!sbuf) return;
-        if (sbuf->sess != this) {
-            this->clone_buffer(sbuf);
-        }
+bool ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
+    if (last_error > HTP_STATUS_OK) return false;
+    auto map_tensor = [this](const ggml_tensor * t) {
+        if (!t) return true;
+        auto * sbuf = this->mmap_tensor(t);
+        if (!sbuf || (sbuf->sess != this && !this->clone_buffer(sbuf))) return false;
         for (auto & sub : this->mdev.sessions) {
-            sub->clone_buffer(sbuf);
+            if (!sub->clone_buffer(sbuf)) return false;
         }
+        return true;
     };
 
     for (auto t : node.get_inputs()) {
-        clone_tensor_buffer(t);
+        if (!map_tensor(t)) return false;
     }
     for (auto t : node.get_outputs()) {
-        clone_tensor_buffer(t);
+        if (!map_tensor(t)) return false;
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
     if (opt_opfusion && fits_tensors && op_batch->try_fuse(node)) {
-        return;
+        return true;
     }
 
     if (op_batch->full() || !fits_tensors) {
         flush_async();
+        if (last_error > HTP_STATUS_OK) return false;
     }
 
     if (op_batch->empty()) {
         start_batch();
         if (!op_batch->fit_tensors(node)) {
-            GGML_ABORT("ggml-hex: %s op does not fit into empty batch (vmem/tensor/buffer limit exceeded)\n", c_name());
+            GGML_LOG_ERROR("ggml-hex: %s op exceeds the vmem/tensor/buffer limit\n", c_name());
+            return false;
         }
     }
 
     op_batch->add_op(node);
+    return true;
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {
@@ -1945,7 +2274,7 @@ void ggml_hexagon_session::enqueue_cpy(const ggml_tensor * src, ggml_tensor * ds
     if (ok && !with_fence && cpy_node.kparams<htp_copy_kernel_params>()->total_elems == 0) {
         return;
     }
-    this->enqueue_op(cpy_node);
+    if (!this->enqueue_op(cpy_node) && last_error == HTP_STATUS_OK) last_error = HTP_STATUS_MMAP_FAILED;
 }
 
 void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq, bool wait) {
@@ -1958,7 +2287,7 @@ void ggml_hexagon_session::enqueue_fence(const ggml_tensor * sync_tensor, uint32
     node->op_params[1] = wait ? 0 : 1;
 
     sync_node.init(node);
-    this->enqueue_op(sync_node);
+    if (!this->enqueue_op(sync_node) && last_error == HTP_STATUS_OK) last_error = HTP_STATUS_MMAP_FAILED;
 }
 
 void ggml_hexagon_session::enqueue_allreduce(
@@ -1996,7 +2325,7 @@ void ggml_hexagon_session::enqueue_allreduce(
         this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
         ar_node.kparams<htp_allreduce_kernel_params>());
 
-    this->enqueue_op(ar_node);
+    if (!this->enqueue_op(ar_node) && last_error == HTP_STATUS_OK) last_error = HTP_STATUS_MMAP_FAILED;
 }
 
 ggml_hexagon_shared_buffer * ggml_hexagon_session::mmap_tensor(const ggml_tensor * t) {
@@ -2006,7 +2335,13 @@ ggml_hexagon_shared_buffer * ggml_hexagon_session::mmap_tensor(const ggml_tensor
     if (!sbuf->mapped) {
         const bool is_weight = ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
         const bool extended  = opt_dma64 && is_weight;
-        sbuf->mmap(extended);
+        try {
+            sbuf->mmap(extended);
+        } catch (const std::runtime_error & err) {
+            GGML_LOG_ERROR("ggml-hex: %s lazy map of %s (%zu bytes) failed: %s\n",
+                           c_name(), t->name, sbuf->size(), err.what());
+            return nullptr;
+        }
     }
     return sbuf;
 }
@@ -2097,6 +2432,21 @@ static size_t ggml_hexagon_measure_max_vmem(ggml_hexagon_session *sess) {
     return vmem - step; // backoff to account for overhead from internal mappings
 }
 
+// nightmare dit/105: dspqueue calls this when the DSP process dies (qualcomm/fastrpc dspqueue_cpu.c: the receive
+// thread's failure, 0x8000040d read as AEE_ECONNRESET). The read loop sees it and stops waiting.
+static void ggml_hexagon_queue_error(dspqueue_t queue, AEEResult error, void * context) {
+    (void) queue;
+    auto * sess = static_cast<ggml_hexagon_session *>(context);
+    if (sess && !sess->closing.load()) {
+        sess->last_error.store(HTP_STATUS_INTERNAL_ERR);
+        int expected = 0;
+        if (sess->queue_error.compare_exchange_strong(expected, error ? (int) error : -1) &&
+            sess->batch_req_seq != sess->batch_rsp_seq) {
+            GGML_LOG_ERROR("ggml-hex: %s dspqueue error 0x%08x: the NPU process stopped\n", sess->c_name(), (unsigned) error);
+        }
+    }
+}
+
 void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) noexcept(false) {
     int phys_idx = config.physical_idx;
     int virt_idx = config.virtual_idx;
@@ -2114,6 +2464,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->batch_req_seq = 0;
     this->batch_rsp_seq = 0;
     this->last_error    = HTP_STATUS_OK;
+    this->queue_error   = 0;
 
     GGML_LOG_DEBUG("ggml-hex: %s allocating new session : domain %u phys-idx %u virt-idx %u\n", this->name.c_str(), this->domain_id, phys_idx, virt_idx);
 
@@ -2259,7 +2610,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                           req_q_size,     // Request  queue size (in bytes)
                           rsp_q_size,     // Response queue size (in bytes)
                           nullptr,        // Read packet callback (we handle reads explicitly)
-                          nullptr,        // Error callback (we handle errors during reads)
+                          ggml_hexagon_queue_error,
                           (void *) this,  // Callback context
                           &queue);
     if (err != 0) {
@@ -2322,6 +2673,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 }
 
 void ggml_hexagon_session::release() noexcept(true) {
+    closing.store(true);
     GGML_LOG_INFO("ggml-hex: releasing session: %s\n", this->name.c_str());
 
     this->mdev.sessions.clear();
@@ -2332,7 +2684,7 @@ void ggml_hexagon_session::release() noexcept(true) {
         // Stop dspqueue/opbatch processing
         err = htp_iface_stop(this->handle);
         if (err != 0) {
-            GGML_ABORT("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
+            GGML_LOG_ERROR("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
         }
     }
 
@@ -2370,7 +2722,7 @@ void ggml_hexagon_session::release() noexcept(true) {
     if (this->valid_queue) {
         err = dspqueue_close(queue);
         if (err != 0) {
-            GGML_ABORT("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
+            GGML_LOG_ERROR("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
         }
     }
 
@@ -2456,6 +2808,7 @@ static bool ggml_hexagon_conv2d_split_batch(const htp_opnode & node, std::vector
 
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
+    sess->graph_map_refused = false;
     HEX_TRACE("graph-prepare.begin session=%s nodes=%d uid=%llu\n", sess->c_name(), graph->n_nodes,
               (unsigned long long) graph->uid);
 
@@ -2484,7 +2837,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
             const htp_op_code opcode = htp_op_remap(n);
             if (opcode == HTP_OP_INVALID) {
-                GGML_ABORT("\nggml-hex: graph-compute %s is not supported\n", ggml_op_desc(n));
+                GGML_LOG_ERROR("\nggml-hex: graph-compute %s is not supported\n", ggml_op_desc(n));
+                return GGML_STATUS_FAILED;
             }
 
             htp_opnode node(opcode, n);
@@ -2492,21 +2846,34 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                       n->name, n->src[0] ? n->src[0]->name : "-",
                       n->src[0] ? ggml_type_name(n->src[0]->type) : "-");
             if (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID ||
-                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_GET_ROWS) {
-                ggml_tensor * src0 = node.node->src[0];
-                if (htp_needs_repack(src0)) {
-                    HEX_TRACE("repack.begin tensor=%s bytes=%zu\n", src0->name, ggml_nbytes(src0));
-                    HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(src0));
-                    std::vector<uint8_t> raw(ggml_nbytes(src0));
-                    memcpy(raw.data(), src0->data, raw.size());
-                    htp_repack_tensor_tiled(src0, raw.data(), raw.size());
-                    auto * extra = (htp_tensor_extra *) src0->extra;
-                    extra->flags |= HTP_TENSOR_TILED;
-                    HEX_TRACE("repack.end tensor=%s\n", src0->name);
+                node.opcode == HTP_OP_MUL_MAT_SEGMENTED || node.opcode == HTP_OP_MUL_MAT_EX || node.opcode == HTP_OP_GET_ROWS) {
+                auto prepare_weight = [&](ggml_tensor * weight) {
+                    ggml_tensor * src0 = htp_is_tile_slice(weight) ? weight->view_src : weight;
+                    if (htp_needs_repack(src0)) {
+                        HEX_TRACE("repack.begin tensor=%s bytes=%zu\n", src0->name, ggml_nbytes(src0));
+                        HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(src0, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(src0));
+                        std::vector<uint8_t> raw(ggml_nbytes(src0));
+                        memcpy(raw.data(), src0->data, raw.size());
+                        htp_repack_tensor_tiled(src0, raw.data(), raw.size());
+                        auto * extra = (htp_tensor_extra *) src0->extra;
+                        extra->flags |= HTP_TENSOR_TILED;
+                        HEX_TRACE("repack.end tensor=%s\n", src0->name);
+                    }
+                    if (src0 != weight && weight->extra && src0->extra) {
+                        auto * extra = static_cast<htp_tensor_extra *>(weight->extra);
+                        extra->flags |= static_cast<htp_tensor_extra *>(src0->extra)->flags & (HTP_TENSOR_TILED | HTP_TENSOR_WEIGHT);
+                    }
+                };
+                prepare_weight(node.node->src[0]);
+                if (node.opcode == HTP_OP_MUL_MAT_EX && ggml_get_op_params_i32(n, 4) == GGML_MUL_MAT_EX_SWIGLU) {
+                    prepare_weight(node.node->src[9]);
                 }
             }
 
-            GGML_ASSERT(htp_kparams_solve(sess, node));
+            if (!htp_kparams_solve(sess, node)) {
+                GGML_LOG_ERROR("ggml-hex: no kernel for %s (%s)\n", ggml_op_desc(n), n->name);
+                return GGML_STATUS_FAILED;
+            }
             HEX_TRACE("kernel-prepare.end index=%d op=%s\n", i, ggml_op_desc(n));
             if (node.opcode == HTP_OP_CONV_2D && ggml_hexagon_conv2d_split_batch(node, computed_nodes)) {
                 continue;
@@ -2529,7 +2896,15 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     HEX_TRACE("graph-enqueue.begin session=%s kernels=%zu cache_hit=%d\n", sess->c_name(), nodes_ptr->size(), cache_hit);
     for (const auto & node : *nodes_ptr) {
-        sess->enqueue_op(node);
+        if (!sess->enqueue_op(node)) {
+            // A host mapping refusal occurs before the DSP sees this op. Drain
+            // any earlier submissions, then allow a smaller graph to retry.
+            sess->flush_sync();
+            sess->cached_uid = 0;
+            sess->cached_nodes.clear();
+            sess->graph_map_refused = true;
+            return sess->last_error == HTP_STATUS_OK ? GGML_STATUS_ALLOC_FAILED : GGML_STATUS_FAILED;
+        }
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
@@ -2548,7 +2923,7 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
     // Wait until all pending ops complete
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        GGML_LOG_ERROR("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
     }
 }
 
@@ -2771,8 +3146,9 @@ static bool ggml_hexagon_cpy_tensor_async_phys(ggml_backend_t backend_src, ggml_
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
-    sess_src->mmap_tensor(src);
+    if (!sess_src->mmap_tensor(src)) return false;
     auto sbuf_dst = sess_dst->mmap_tensor(dst);
+    if (!sbuf_dst) return false;
 
     if (!sess_src->clone_buffer(sbuf_dst)) { return false; }
 
@@ -2804,7 +3180,7 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
     auto sbuf_src = sess_src->mmap_tensor(src);
-    sess_dst->mmap_tensor(dst);
+    if (!sbuf_src || !sess_dst->mmap_tensor(dst)) return false;
 
     if (!sess_dst->clone_buffer(sbuf_src)) { return false; }
 
@@ -2818,6 +3194,7 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
 }
 
 static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (htp_fp8_source(src) || htp_fp8_source(dst)) return false;
     if (!ggml_backend_is_hexagon(backend_src) || !ggml_backend_is_hexagon(backend_dst)) {
         return false;
     }
@@ -2836,6 +3213,7 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
 
     if (sess_src == sess_dst) {
         HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n", sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
+        if (!sess_src->mmap_tensor(src) || !sess_dst->mmap_tensor(dst)) return false;
         sess_src->enqueue_cpy(src, dst);
         return true;
     }
@@ -2878,14 +3256,30 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
         hex_event->sess->flush_async();
     }
 
-    while (true) {
+    // A batch rejected before dispatch (e.g. a failed map) cannot write its fence.
+    // Let fast completions use the fence; collect queue errors on a longer wait.
+    auto check_queue = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    while (hex_event->sess->last_error == HTP_STATUS_OK) {
         if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
             uint32_t status = fence[1].load(std::memory_order_acquire);
             if (status > HTP_STATUS_OK) {
-                GGML_ABORT("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
+                hex_event->sess->last_error = status;
+                GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
                            hex_event->sess->c_name(), status_to_str(status));
             }
             break;
+        }
+        if (std::chrono::steady_clock::now() >= check_queue) {
+            auto * sess = hex_event->sess;
+            if (sess->batch_req_seq == sess->batch_rsp_seq) {
+                if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) < 0) {
+                    GGML_LOG_ERROR("ggml-hex: %s event fence missing after batch completion\n", sess->c_name());
+                    sess->fail_queue(-1);
+                }
+                break;
+            }
+            sess->flush_pending(false);
+            check_queue = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
         }
         std::this_thread::yield();
     }
@@ -2955,7 +3349,8 @@ static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const 
                 sess->c_name(), tensor->name, data, offset, size, tensor->buffer ? (int) tensor->buffer->usage : -1);
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s get-tensor-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        GGML_LOG_ERROR("ggml-hex: %s get-tensor-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        return;
     }
     ggml_backend_tensor_get(tensor, data, offset, size);
 }
@@ -2987,7 +3382,8 @@ static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, tensor->buffer ? (int) tensor->buffer->usage : -1);
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
-        GGML_ABORT("ggml-hex: %s get-tensor-2d-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        GGML_LOG_ERROR("ggml-hex: %s get-tensor-2d-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+        return;
     }
     ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
@@ -3023,13 +3419,23 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
 
 // device interface
 
-static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_hexagon_session * sess) {
+struct nm_hmx_selftest_result {
+    int    status = 0;   // 0 computed, -1 no buffer, -2 compute failed, -3 unexpected matmul route
+    double rel    = 0.0;
+    double ratio  = 0.0;
+    double maxerr = 0.0;
+};
+
+static nm_hmx_selftest_result nm_hmx_selftest_run(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type wtype,
+                                                  bool w8a8) {
+    nm_hmx_selftest_result r;
+
     const int64_t K = 256, M = 256, N = 64;
     ggml_init_params pw = { ggml_tensor_overhead(), nullptr, true };
     ggml_init_params pa = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context *   cw = ggml_init(pw);
     ggml_context *   ca = ggml_init(pa);
-    ggml_tensor *    w  = ggml_new_tensor_2d(cw, GGML_TYPE_Q4_0, K, M);
+    ggml_tensor *    w  = ggml_new_tensor_2d(cw, wtype, K, M);
     ggml_tensor *    x  = ggml_new_tensor_2d(ca, GGML_TYPE_F32, K, N);
     ggml_tensor *    y  = ggml_mul_mat(ca, w, x);  // [M, N]
     ggml_cgraph *    gf = ggml_new_graph(ca);
@@ -3039,7 +3445,7 @@ static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t
     ggml_backend_buffer_t      bw   = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
     ggml_backend_buffer_t      ba   = bw ? ggml_backend_alloc_ctx_tensors_from_buft(ca, buft) : nullptr;
     if (!bw || !ba) {
-        GGML_LOG_WARN("ggml-hex: %s HMX self-test: no buffer\n", sess->c_name());
+        r.status = -1;
     } else {
         ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
@@ -3051,19 +3457,23 @@ static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t
         };
         for (auto & v : wf) { v = rnd(); }
         for (auto & v : xf) { v = rnd(); }
-        std::vector<uint8_t> wq(ggml_row_size(GGML_TYPE_Q4_0, K) * M);
-        ggml_quantize_chunk(GGML_TYPE_Q4_0, wf.data(), wq.data(), 0, M, K, nullptr);
+        std::vector<uint8_t> wq(ggml_row_size(wtype, K) * M);
+        ggml_quantize_chunk(wtype, wf.data(), wq.data(), 0, M, K, nullptr);
         ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
         ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
 
-        const ggml_status  st = ggml_backend_graph_compute(backend, gf);
+        htp_hmx_routed = 0;
+        htp_hmx_probe = w8a8 ? 8 : 16;
+        ggml_status st = ggml_backend_graph_compute(backend, gf);
+        if (st == GGML_STATUS_SUCCESS) st = ggml_backend_get_status(backend);
+        htp_hmx_probe = 0;
         std::vector<float> yf(M * N, 0.0f);
         if (st == GGML_STATUS_SUCCESS) {
             ggml_backend_tensor_get(y, yf.data(), 0, yf.size() * sizeof(float));
         }
 
         std::vector<float> wd(K * M);
-        ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float(wq.data(), wd.data(), K * M);
+        ggml_get_type_traits(wtype)->to_float(wq.data(), wd.data(), K * M);
         double err2 = 0.0, ref2 = 0.0, out2 = 0.0, maxerr = 0.0;
         for (int64_t n = 0; n < N; n++) {
             for (int64_t m = 0; m < M; m++) {
@@ -3078,20 +3488,95 @@ static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t
                 maxerr = std::max(maxerr, std::fabs(out - ref));
             }
         }
-        const double rel   = std::sqrt(err2 / std::max(ref2, 1e-30));
-        const double ratio = std::sqrt(out2 / std::max(ref2, 1e-30));
-        const char * verdict = st != GGML_STATUS_SUCCESS ? "FAILED"
-                             : rel < 0.05                ? "ok"
-                             : ratio < 0.01              ? "WRONG (zeros)"
-                                                         : "WRONG";
-        // The explicitly requested verdict must also be visible in GGML_QUIET_LOGS builds.
-        fprintf(stderr, "ggml-hex: %s HMX self-test: %s, rel-err %.4f, out/ref %.3f, max-err %.3g\n",
-                sess->c_name(), verdict, rel, ratio, maxerr);
+        r.rel    = std::sqrt(err2 / std::max(ref2, 1e-30));
+        r.ratio  = std::sqrt(out2 / std::max(ref2, 1e-30));
+        r.maxerr = maxerr;
+        r.status = st != GGML_STATUS_SUCCESS ? -2 : htp_hmx_routed != (w8a8 ? 8 : 16) ? -3 : 0;
     }
     if (ba) { ggml_backend_buffer_free(ba); }
     if (bw) { ggml_backend_buffer_free(bw); }
     ggml_free(ca);
     ggml_free(cw);
+    return r;
+}
+
+static const char * nm_hmx_selftest_verdict(const nm_hmx_selftest_result & r) {
+    return r.status == -1  ? "no buffer"
+         : r.status == -2  ? "FAILED"
+         : r.status == -3  ? "NOT ROUTED"
+         : r.rel < 0.05    ? "ok"
+         : r.ratio < 0.01  ? "WRONG (zeros)"
+                           : "WRONG";
+}
+
+static void ggml_hexagon_hmx_selftest(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_hexagon_session * sess) {
+    const auto r = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q4_0, false);
+    sess->fp16_passed = r.status == 0 && r.rel < 0.05;
+    fprintf(stderr, "ggml-hex: %s HMX self-test: %s, rel-err %.4f, out/ref %.3f, max-err %.3g\n",
+            sess->c_name(), nm_hmx_selftest_verdict(r), r.rel, r.ratio, r.maxerr);
+}
+
+static void ggml_hexagon_int8_selftest(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_hexagon_session * sess) {
+    const auto q4 = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q4_0, true);
+    const auto q8 = nm_hmx_selftest_run(backend, dev, GGML_TYPE_Q8_0, true);
+    sess->int8_passed = q4.status == 0 && q8.status == 0 && q4.rel < 0.05 && q8.rel < 0.05;
+    const auto & worst = q4.status || !(q4.rel < 0.05) ? q4 : q8;
+    fprintf(stderr, "ggml-hex: %s HMX int8 self-test: %s, q4_0 %.4f, q8_0 %.4f\n",
+            sess->c_name(), nm_hmx_selftest_verdict(worst), q4.rel, q8.rel);
+}
+
+static bool hexagon_requires_int8() {
+#if defined(__ANDROID__)
+    char soc[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.soc.model", soc);
+    if (!strncasecmp(soc, "SM8635", 6) || !strncasecmp(soc, "SM8735", 6)) return true;
+#endif
+    const char * only = getenv("GGML_HEXAGON_HMX_I8ONLY");
+    return only && atoi(only);
+}
+
+// A successful FP16 probe must have reached FP16 HMX, not a fallback. A
+// numerically wrong unit is bypassed for the lifetime of this DSP session.
+// An actual RPC error poisons the session and must reach the caller.
+static ggml_hexagon_dit_route ggml_backend_hexagon_configure_dit(ggml_backend_t backend, ggml_hexagon_dit_config * cfg) {
+    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
+    if (!cfg || sess->last_error > HTP_STATUS_OK) return GGML_HEXAGON_DIT_ERROR;
+    cfg->arch = opt_arch;
+    cfg->workers = cfg->video && !opt_nhvx ? (std::min)(sess->n_hvx, 4u) : sess->n_hvx;
+    const bool hmx = sess->n_hmx && sess->mdev.count == 1 && opt_mm_select >= 2;
+    const bool only = hexagon_requires_int8();
+    if (hmx && !only) {
+        std::call_once(sess->hmx_selftest_once, ggml_hexagon_hmx_selftest, backend, backend->device, sess);
+    }
+    const bool fp16 = !only && sess->fp16_passed;
+    const char * override_w8a8 = getenv("GGML_HEXAGON_W8A8");
+    const bool prefer = override_w8a8 ? atoi(override_w8a8) != 0 : (cfg->prefer_int8 && opt_arch >= 75);
+    const bool test_int8 = hmx && opt_arch >= 73 && opt_arch <= 81 &&
+                           (fp16 ? prefer : (!cfg->video && (only || !override_w8a8 || prefer)));
+    if (test_int8 && sess->last_error == HTP_STATUS_OK) {
+        std::call_once(sess->int8_selftest_once, ggml_hexagon_int8_selftest, backend, backend->device, sess);
+    }
+    if (sess->last_error != HTP_STATUS_OK) return GGML_HEXAGON_DIT_ERROR;
+
+    const bool enabled = test_int8 && sess->int8_passed;
+    const bool i8only = enabled && !fp16;
+    const bool disable = !fp16 && !enabled && sess->mdev.count == 1 && opt_mm_select >= 2;
+    if (!sess->dit_configured || sess->w8a8 != enabled || sess->i8only != i8only ||
+        sess->disable_hmx != disable || sess->lora_active != cfg->lora_active ||
+        sess->lora_merged != cfg->lora_merged || sess->n_threads != (uint32_t) cfg->workers) {
+        sess->cached_uid = 0;
+        sess->cached_nodes.clear();
+    }
+    if (cfg->model_changed) sess->fp8_unreused = 0;
+    sess->dit_configured = true;
+    sess->w8a8 = enabled;
+    sess->i8only = i8only;
+    sess->disable_hmx = disable;
+    sess->lora_active = cfg->lora_active;
+    sess->lora_merged = cfg->lora_merged;
+    sess->n_threads = (uint32_t) cfg->workers;
+    if (enabled) return i8only ? GGML_HEXAGON_DIT_INT8_ONLY : GGML_HEXAGON_DIT_MIXED;
+    return htp_session_n_hmx(sess) ? GGML_HEXAGON_DIT_FP16 : GGML_HEXAGON_DIT_HVX;
 }
 
 static ggml_backend_t ggml_backend_hexagon_device_init(ggml_backend_dev_t dev, const char * params) {
@@ -3107,8 +3592,23 @@ static ggml_backend_t ggml_backend_hexagon_device_init(ggml_backend_dev_t dev, c
     };
 
     const char * selftest = getenv("NM_HMX_SELFTEST");
-    if (sess->n_hmx && selftest && atoi(selftest) != 0) {
-        std::call_once(sess->hmx_selftest_once, ggml_hexagon_hmx_selftest, backend, dev, sess);
+    const char * probe8 = getenv("NM_HMX_I8_SELFTEST");
+    const char * int8 = getenv("GGML_HEXAGON_W8A8");
+    const char * only = getenv("GGML_HEXAGON_HMX_I8ONLY");
+    const bool i8only = hexagon_requires_int8();
+    if (sess->n_hmx && selftest && atoi(selftest)) {
+        if (i8only) {
+            fprintf(stderr, "ggml-hex: %s HMX self-test: skipped (HMX_I8ONLY)\n", sess->c_name());
+        } else {
+            std::call_once(sess->hmx_selftest_once, ggml_hexagon_hmx_selftest, backend, dev, sess);
+        }
+    }
+    if (probe8 && atoi(probe8) && sess->n_hmx && opt_arch >= 73) {
+        std::call_once(sess->int8_selftest_once, ggml_hexagon_int8_selftest, backend, dev, sess);
+    }
+    if (!sess->dit_configured && (int8 || only || i8only)) {
+        ggml_hexagon_dit_config cfg{};
+        ggml_backend_hexagon_configure_dit(backend, &cfg);
     }
     return backend;
 }
@@ -3173,6 +3673,16 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
+
+    // Keep the v73/v75 device workarounds scoped to DiT. On an INT8-only
+    // device the VAE and SiTU use the new wide-row DMA implementations.
+    if (sess->dit_configured && opt_arch < 79 && !opt_opfilter) {
+        if (op->op == GGML_OP_CONCAT || (!sess->i8only && op->op == GGML_OP_CONV_2D_UPSCALE)) return false;
+        if (op->op == GGML_OP_GLU && opt_arch < 75) {
+            const auto glu = ggml_get_glu_op(op);
+            if (glu == GGML_GLU_OP_SWIGLU || (!sess->i8only && glu == GGML_GLU_OP_SITU)) return false;
+        }
+    }
 
     // reject ops that match the filter
     if (opt_opfilter && std::regex_match(ggml_op_desc(op), *opt_opfilter)) {
@@ -3422,12 +3932,43 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
     return &dev_ctx->buffer_type;
 }
 
+static enum ggml_status ggml_backend_hexagon_status(ggml_backend_t backend) {
+    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
+    return sess->last_error.load() > HTP_STATUS_OK ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+}
+
+static const char * ggml_backend_hexagon_failure_reason(ggml_backend_t backend) {
+    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
+    const uint32_t error = sess->last_error.load();
+    if (error != HTP_STATUS_OK) return status_to_str(error);
+    return sess->graph_map_refused ? "HOST-MAP-REFUSED" : nullptr;
+}
+
+static bool ggml_backend_hexagon_is_i8only(ggml_backend_t backend) {
+    return htp_session_i8only(static_cast<ggml_hexagon_session *>(backend->context));
+}
+
 static bool ggml_backend_hexagon_is_dma64_enabled(void) {
     return opt_dma64;
 }
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_hexagon_set_fp8_source") == 0) {
+        return (void *) ggml_backend_hexagon_set_fp8_source;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_configure_dit") == 0) {
+        return (void *) ggml_backend_hexagon_configure_dit;
+    }
+    if (strcmp(name, "ggml_backend_get_status") == 0) {
+        return (void *) ggml_backend_hexagon_status;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_failure_reason") == 0) {
+        return (void *) ggml_backend_hexagon_failure_reason;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_is_i8only") == 0) {
+        return (void *) ggml_backend_hexagon_is_i8only;
+    }
     if (strcmp(name, "ggml_backend_hexagon_is_dma64_enabled") == 0) {
         return (void *) ggml_backend_hexagon_is_dma64_enabled;
     }
@@ -3664,6 +4205,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
+    if (const char * fwht = getenv("GGML_HEXAGON_W8A8_FWHT")) opt_w8a8_fwht = atoi(fwht);
+    if (const char * keep = getenv("GGML_HEXAGON_W8A8_KEEP")) opt_w8a8_keep = atoi(keep);
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;

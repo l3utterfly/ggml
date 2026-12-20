@@ -22,14 +22,10 @@ struct qknorm_rope_context {
     uint32_t src_batch_stride;
     float epsilon;
     uint32_t scratch_stride;
+    bool split_half;
 };
 
-static inline void qknorm_rope_pack_theta(float * restrict packed, const float * restrict src, uint32_t head_dim) {
-    for (uint32_t i = 0; i < head_dim / 2; ++i) {
-        packed[2 * i + 0] = src[4 * i + 0];
-        packed[2 * i + 1] = src[4 * i + 2];
-    }
-}
+#include "qknorm-rope.h"
 
 static inline void qknorm_rope_apply_interleaved(float * restrict dst, const float * restrict src,
                                                   const float * restrict theta, uint32_t head_dim) {
@@ -111,7 +107,11 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
                     float * dst = c->dst + (((size_t) batch * c->n_heads + head) * c->n_tokens + token) * c->head_dim;
                     hvx_fast_rms_norm_mul_f32((const uint8_t *) src, (const uint8_t *) c->weight,
                                                (uint8_t *) normalized, c->head_dim, c->epsilon, 0.0f);
-                    qknorm_rope_apply_interleaved(dst, normalized, theta_packed[token - block], c->head_dim);
+                    if (c->split_half) {
+                        qknorm_rope_apply_split_half(dst, normalized, theta_packed[token - block], c->head_dim);
+                    } else {
+                        qknorm_rope_apply_interleaved(dst, normalized, theta_packed[token - block], c->head_dim);
+                    }
                 }
             }
         }
@@ -170,6 +170,7 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
         .src_batch_stride = src->nb[3],
         .epsilon = epsilon,
         .scratch_stride = 2 * head_dim,
+        .split_half = octx->op == HTP_OP_QKNORM_ROPE_HALF,
     };
 
     work_queue_run(octx->ctx->work_queue, qknorm_rope_worker, &c, n_threads);
