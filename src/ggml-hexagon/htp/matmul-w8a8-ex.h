@@ -29,7 +29,7 @@ void nm_w8a8_ex_rescale_init(void * mem, struct htp_context * ctx, uint32_t nth,
                              uint32_t aligned_tile_size, const float * w_scale, uint32_t w_scale_ct_stride);
 void nm_w8a8_ex_rescale_part(unsigned int i, void * mem);
 void nm_w8a8_ex_quantize(struct htp_context * ctx, uint32_t nth, const float * src, uint32_t stride, uint32_t n_rows, uint32_t k,
-                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, bool use_fwht);
+                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, uint32_t f32_slots, bool use_fwht);
 void nm_w8a8_ex_hmx(uint8_t * out, const uint8_t * act, const uint8_t * wt, const uint8_t * wt_bias, uint32_t n_rows, uint32_t n_cols, uint32_t k);
 // dit/166: `n_ct` column tiles of kept INT8 weight between DDR and a chunk of `chunk_ct` in VTCM, where they begin at column tile `ct0`.
 // Returns the DMA transfers pushed; the caller pops them.

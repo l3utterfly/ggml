@@ -3257,12 +3257,16 @@ struct ggml_tensor * ggml_rms_norm_inplace(
     return ggml_rms_norm_impl(ctx, a, eps, true);
 }
 
-struct ggml_tensor * ggml_qknorm_rope(
+struct ggml_tensor * ggml_qknorm_rope_typed(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * weight,
         struct ggml_tensor  * theta,
-        float                 eps) {
+        float                 eps,
+        bool                  split_half,
+        enum ggml_type        dst_type) {
+    GGML_ASSERT(dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16);
+    GGML_ASSERT(!split_half || a->ne[0] % 2 == 0);
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     GGML_ASSERT(weight->type == GGML_TYPE_F32);
     GGML_ASSERT(theta->type == GGML_TYPE_F32);
@@ -3270,9 +3274,11 @@ struct ggml_tensor * ggml_qknorm_rope(
     GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
 
     const int64_t ne[3] = { a->ne[0], a->ne[2], a->ne[1] * a->ne[3] };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, dst_type, 3, ne);
 
     ggml_set_op_params(result, &eps, sizeof(eps));
+    // nightmare (dit/119): split-half pairs (j, j + d/2), op_params[1] = 1 (ggml.h)
+    ggml_set_op_params_i32(result, 1, split_half ? 1 : 0);
     result->op     = GGML_OP_QKNORM_ROPE;
     result->src[0] = a;
     result->src[1] = weight;
@@ -3281,17 +3287,22 @@ struct ggml_tensor * ggml_qknorm_rope(
     return result;
 }
 
-// nightmare (dit/119): split-half pairs (j, j + d/2), op_params[1] = 1 (ggml.h)
+struct ggml_tensor * ggml_qknorm_rope(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * theta,
+        float                 eps) {
+    return ggml_qknorm_rope_typed(ctx, a, weight, theta, eps, false, GGML_TYPE_F32);
+}
+
 struct ggml_tensor * ggml_qknorm_rope_half(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * weight,
         struct ggml_tensor  * theta,
         float                 eps) {
-    GGML_ASSERT(a->ne[0] % 2 == 0);
-    struct ggml_tensor * result = ggml_qknorm_rope(ctx, a, weight, theta, eps);
-    ggml_set_op_params_i32(result, 1, 1);
-    return result;
+    return ggml_qknorm_rope_typed(ctx, a, weight, theta, eps, true, GGML_TYPE_F32);
 }
 
 // ggml_rms_norm_back

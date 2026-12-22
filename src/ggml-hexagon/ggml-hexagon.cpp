@@ -366,6 +366,13 @@ struct ggml_hexagon_session {
     // A host map failure belongs to this graph only. Unlike a DSP error
     // it must not poison subsequent work on the same queue.
     std::atomic<bool> graph_map_refused{false};
+
+    // While a host can cancel, a graph goes out in batches of at least this many ops with one in flight, and the host
+    // is asked between them. A whole diffusion step is otherwise a single submission.
+    static constexpr uint32_t ABORT_BATCH_OPS = 32;
+    ggml_abort_callback abort_callback      = nullptr;
+    void *              abort_callback_data = nullptr;
+    bool                graph_aborted       = false;
     std::atomic<int>      queue_error{0};
     std::atomic<bool>     closing{false};
     uint32_t              unmap_failures = 0;
@@ -862,7 +869,7 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         extra->flags |= HTP_TENSOR_WEIGHT;
-        if (htp_is_conv2d_weight(tensor)) {
+        if (htp_is_conv2d_weight(tensor) && (tensor->ne[2] % 32 == 0 || !htp_session_i8only(sess))) {
             if (!(extra->flags & HTP_TENSOR_CONV2D)) {
                 memset(tensor->data, 0, htp_conv2d_weight_size(tensor));
             }
@@ -973,7 +980,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_2d(ggml_backend_buffer_t buff
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         extra->flags |= HTP_TENSOR_WEIGHT;
-        if (htp_is_conv2d_weight(tensor)) {
+        if (htp_is_conv2d_weight(tensor) && (tensor->ne[2] % 32 == 0 || !htp_session_i8only(sess))) {
             if (!(extra->flags & HTP_TENSOR_CONV2D)) {
                 memset(tensor->data, 0, htp_conv2d_weight_size(tensor));
             }
@@ -2222,9 +2229,20 @@ bool ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
         return true;
     }
 
-    if (op_batch->full() || !fits_tensors) {
+    // The op did not fuse with the one before, and nothing fuses further back: a cut here changes no kernel.
+    const bool abort_point = abort_callback && mdev.count == 1 && op_batch->n_ops >= ABORT_BATCH_OPS;
+    if (op_batch->full() || !fits_tensors || abort_point) {
         flush_async();
         if (last_error > HTP_STATUS_OK) return false;
+    }
+    if (abort_point) {
+        while (batch_req_seq - batch_rsp_seq > 1 && !queue_error && last_error == HTP_STATUS_OK) {
+            flush_pending(false);
+        }
+        if (abort_callback(abort_callback_data)) {
+            graph_aborted = true;
+            return false;
+        }
     }
 
     if (op_batch->empty()) {
@@ -2897,6 +2915,12 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     HEX_TRACE("graph-enqueue.begin session=%s kernels=%zu cache_hit=%d\n", sess->c_name(), nodes_ptr->size(), cache_hit);
     for (const auto & node : *nodes_ptr) {
         if (!sess->enqueue_op(node)) {
+            if (sess->graph_aborted) {
+                sess->graph_aborted = false;
+                sess->op_batch->reset();
+                sess->flush_pending(true);
+                return sess->last_error == HTP_STATUS_OK ? GGML_STATUS_ABORTED : GGML_STATUS_FAILED;
+            }
             // A host mapping refusal occurs before the DSP sees this op. Drain
             // any earlier submissions, then allow a smaller graph to retry.
             sess->flush_sync();
@@ -3567,7 +3591,9 @@ static ggml_hexagon_dit_route ggml_backend_hexagon_configure_dit(ggml_backend_t 
         sess->cached_uid = 0;
         sess->cached_nodes.clear();
     }
-    if (cfg->model_changed) sess->fp8_unreused = 0;
+    // Counted anew for each generation. One that is cancelled during its first steps drops its tiles before they are
+    // reused, and the FP8 model then ran without the tile cache until it was loaded again.
+    sess->fp8_unreused = 0;
     sess->dit_configured = true;
     sess->w8a8 = enabled;
     sess->i8only = i8only;
@@ -3944,6 +3970,12 @@ static const char * ggml_backend_hexagon_failure_reason(ggml_backend_t backend) 
     return sess->graph_map_refused ? "HOST-MAP-REFUSED" : nullptr;
 }
 
+static void ggml_backend_hexagon_set_abort_callback(ggml_backend_t backend, ggml_abort_callback callback, void * data) {
+    auto * sess = static_cast<ggml_hexagon_session *>(backend->context);
+    sess->abort_callback      = callback;
+    sess->abort_callback_data = data;
+}
+
 static bool ggml_backend_hexagon_is_i8only(ggml_backend_t backend) {
     return htp_session_i8only(static_cast<ggml_hexagon_session *>(backend->context));
 }
@@ -3962,6 +3994,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_get_status") == 0) {
         return (void *) ggml_backend_hexagon_status;
+    }
+    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
+        return (void *) ggml_backend_hexagon_set_abort_callback;
     }
     if (strcmp(name, "ggml_backend_hexagon_failure_reason") == 0) {
         return (void *) ggml_backend_hexagon_failure_reason;

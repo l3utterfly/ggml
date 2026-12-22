@@ -30,6 +30,7 @@
 #if __HVX_ARCH__ >= 73
 
 #include "hmx-w8a8-compat.h"
+#include "hvx-q2-k.h"
 #include "hmx-mm-w8a8-kernels.h"
 
 // --- our tiles -> upstream's weight.b byte order, in place, per tile ---
@@ -60,6 +61,7 @@ static inline void nm_w8a8_fix_q8_0_tile(uint8_t * restrict tile) {
     }
 }
 
+// Q2_K tiles already hold upstream's bytes (row * 4 + k % 4), so they need no fix.
 // F8_E4M3 (ours, the fp8 HMX layout): byte g*128 + row*4 + b holds k 4g + {0,2,1,3}[b]. Upstream: k 4g + b.
 static inline void nm_w8a8_fix_f8_tile(uint8_t * restrict tile) {
     const HVX_Vector keep = Q6_V_vsplat_R(0xff0000ff);
@@ -177,6 +179,7 @@ typedef struct {
     float *                   vtcm_act_scales;
     uint8_t *                 vtcm_f32;     // per-thread scratch base
     size_t                    f32_per_thread;
+    uint32_t                  f32_slots;    // buffers of f32_per_thread a thread has: 1 or 2
     uint32_t                  n_rows;
     uint32_t                  mc_pad;
     uint32_t                  k;
@@ -188,26 +191,58 @@ typedef struct {
     uint32_t                  k0;
 } nm_w8a8_act_job_t;
 
+static inline uint32_t nm_w8a8_act_valid(const nm_w8a8_act_job_t * job, uint32_t r) {
+    return r < job->n_rows ? hex_smin(job->n_rows - r, HTP_MM_W8A8_ACT_ROWS) : 0;
+}
+
+static inline void nm_w8a8_act_fetch(const nm_w8a8_act_job_t * job, dma_queue * q, uint8_t * buf, uint32_t r) {
+    const uint32_t valid = nm_w8a8_act_valid(job, r);
+    if (valid == 0) {
+        return;
+    }
+    const size_t row_bytes = (size_t) job->k * sizeof(float);
+    const size_t first     = job->src1 ? (size_t) job->k0 * sizeof(float) : row_bytes;
+    dma_queue_push(q, dma_make_data(buf, job->src + (size_t) r * job->act_stride),
+                   row_bytes, (size_t) job->act_stride * sizeof(float), first, valid);
+    if (job->src1) {
+        dma_queue_push(q, dma_make_data(buf + first, job->src1 + (size_t) r * job->src1_stride),
+                       row_bytes, (size_t) job->src1_stride * sizeof(float), row_bytes - first, valid);
+    }
+}
+
+static inline void nm_w8a8_act_wait(const nm_w8a8_act_job_t * job, dma_queue * q, uint32_t r) {
+    if (nm_w8a8_act_valid(job, r) > 0) {
+        dma_queue_pop(q);
+        if (job->src1) {
+            dma_queue_pop(q);
+        }
+    }
+}
+
+// FancyAI (d6438b2): with two buffers a thread's next rows are on their way while it quantizes the current ones.
 static void nm_w8a8_act_worker(unsigned int n, unsigned int i, void * data) {
     const nm_w8a8_act_job_t * job = (const nm_w8a8_act_job_t *) data;
     struct htp_thread_trace * tr  = &job->ctx->trace[i];
     dma_queue *               q   = job->ctx->dma[i];
-    uint8_t *                 buf = job->vtcm_f32 + (size_t) i * job->f32_per_thread;
+    const uint32_t            slots     = job->f32_slots;
+    const uint32_t            step      = n * HTP_MM_W8A8_ACT_ROWS;
     const size_t              row_bytes = (size_t) job->k * sizeof(float);
+    uint8_t * const           base      = job->vtcm_f32 + (size_t) i * slots * job->f32_per_thread;
+    uint32_t                  slot      = 0;
 
-    for (uint32_t r = i * HTP_MM_W8A8_ACT_ROWS; r < job->mc_pad; r += n * HTP_MM_W8A8_ACT_ROWS) {
-        const uint32_t valid = (r < job->n_rows) ? hex_smin(job->n_rows - r, HTP_MM_W8A8_ACT_ROWS) : 0;
-        if (valid > 0) {
-            const size_t first = job->src1 ? (size_t) job->k0 * sizeof(float) : row_bytes;
-            dma_queue_push(q, dma_make_data(buf, job->src + (size_t) r * job->act_stride),
-                           row_bytes, (size_t) job->act_stride * sizeof(float), first, valid);
-            if (job->src1) {
-                dma_queue_push(q, dma_make_data(buf + first, job->src1 + (size_t) r * job->src1_stride),
-                               row_bytes, (size_t) job->src1_stride * sizeof(float), row_bytes - first, valid);
-                dma_queue_pop(q);
-            }
-            dma_queue_pop(q);
+    if (slots > 1) {
+        nm_w8a8_act_fetch(job, q, base, i * HTP_MM_W8A8_ACT_ROWS);
+    }
+    for (uint32_t r = i * HTP_MM_W8A8_ACT_ROWS; r < job->mc_pad; r += step) {
+        const uint32_t valid = nm_w8a8_act_valid(job, r);
+        uint8_t *      buf   = base + slot * job->f32_per_thread;
+        if (slots > 1) {
+            slot ^= 1u;
+            nm_w8a8_act_fetch(job, q, base + slot * job->f32_per_thread, r + step);
+        } else {
+            nm_w8a8_act_fetch(job, q, buf, r);
         }
+        nm_w8a8_act_wait(job, q, r);
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_A_QUANT, r);
         quantize_act_step_rows_f32_w8a8(job->vtcm_act, job->vtcm_act_scales, buf, row_bytes, r, valid, job->mc_pad,
                                         job->k / 32, job->n_groups, job->k, job->use_fwht);
@@ -486,6 +521,7 @@ int hmx_w8a8_mm_2d_f32(struct htp_context * ctx, float * dst, const float * bias
                 .vtcm_act_scales = act_scales,
                 .vtcm_f32        = base + L.off_act_f32,
                 .f32_per_thread  = L.act_f32_per_thread,
+                .f32_slots       = L.act_f32_slots,
                 .n_rows          = n_rows,
                 .mc_pad          = mc_pad,
                 .k               = (uint32_t) k,
@@ -625,10 +661,10 @@ void nm_w8a8_ex_rescale_part(unsigned int i, void * mem) {
 }
 
 void nm_w8a8_ex_quantize(struct htp_context * ctx, uint32_t nth, const float * src, uint32_t stride, uint32_t n_rows, uint32_t k,
-                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, bool use_fwht) {
+                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, uint32_t f32_slots, bool use_fwht) {
     const uint32_t   mc_pad = hex_align_up(n_rows, 64);
     nm_w8a8_act_job_t aj = {
-        .ctx = ctx, .src = src, .vtcm_act = act, .vtcm_act_scales = act_scales, .vtcm_f32 = f32, .f32_per_thread = f32_per_thread,
+        .ctx = ctx, .src = src, .vtcm_act = act, .vtcm_act_scales = act_scales, .vtcm_f32 = f32, .f32_per_thread = f32_per_thread, .f32_slots = f32_slots,
         .n_rows = n_rows, .mc_pad = mc_pad, .k = k, .act_stride = stride,
         .n_groups = (k + HTP_MM_W8A8_KGROUP - 1) / HTP_MM_W8A8_KGROUP, .use_fwht = use_fwht,
     };
@@ -842,7 +878,7 @@ void nm_w8a8_ex_rescale_init(void * mem, struct htp_context * ctx, uint32_t nth,
                              uint32_t aligned_tile_size, const float * w_scale, uint32_t w_scale_ct_stride) {}
 void nm_w8a8_ex_rescale_part(unsigned int i, void * mem) {}
 void nm_w8a8_ex_quantize(struct htp_context * ctx, uint32_t nth, const float * src, uint32_t stride, uint32_t n_rows, uint32_t k,
-                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, bool use_fwht) {}
+                         uint8_t * act, float * act_scales, uint8_t * f32, size_t f32_per_thread, uint32_t f32_slots, bool use_fwht) {}
 void nm_w8a8_ex_hmx(uint8_t * out, const uint8_t * act, const uint8_t * wt, const uint8_t * wt_bias, uint32_t n_rows, uint32_t n_cols, uint32_t k) {}
 void nm_w8a8_ex_to_tiles(unsigned int n, unsigned int i, const struct nm_w8a8_tiles_job * st) {}
 uint32_t nm_w8a8_keep_push(struct htp_context * ctx, bool store, uint8_t * wt, size_t bias_offset, uint8_t * scales, dma_addr_t tiles,

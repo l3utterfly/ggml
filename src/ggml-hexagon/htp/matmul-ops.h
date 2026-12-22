@@ -804,7 +804,8 @@ static inline uint32_t htp_mm_w8a8_keep_tail_bytes(uint32_t k) {  // a column ti
 }
 
 static inline bool htp_mm_w8a8_weight_type(int wtype) {
-    return wtype == HTP_TYPE_Q4_0 || wtype == HTP_TYPE_Q8_0 || wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_MXFP4;  // dit/139
+    return wtype == HTP_TYPE_Q4_0 || wtype == HTP_TYPE_Q8_0 || wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_MXFP4 ||  // dit/139
+           wtype == HTP_TYPE_Q2_K;
 }
 
 struct htp_mm_w8a8_layout {
@@ -816,6 +817,7 @@ struct htp_mm_w8a8_layout {
     size_t off_out[2];        // n_groups x mc_pad x nc_pad x 16-bit, two planes
     size_t off_act_f32;       // per-thread f32 rows for the activation quantizer (overlaps the weight area)
     size_t act_f32_per_thread;
+    uint32_t act_f32_slots;   // 2: the next rows are fetched while the current ones are quantized
     size_t wt_bias_offset;
     size_t wt_scales_offset;
     size_t total;
@@ -854,7 +856,10 @@ static inline void htp_mm_w8a8_layout_build(struct htp_mm_w8a8_layout * L, uint3
 
     L->act_f32_per_thread = hex_align_up((size_t) HTP_MM_W8A8_ACT_ROWS * k * sizeof(float), 128);
     L->off_act_f32        = group_b;
-    const size_t act_f32_end = group_b + L->act_f32_per_thread * (n_threads ? n_threads : 1);
+    // The second slot only uses room the weight area already takes, so it never costs a smaller chunk.
+    const size_t act_f32_one = L->act_f32_per_thread * (n_threads ? n_threads : 1);
+    L->act_f32_slots         = group_b + 2 * act_f32_one <= off ? 2 : 1;
+    const size_t act_f32_end = group_b + act_f32_one;
 
     L->wt_bias_offset   = w_tiles;
     L->wt_scales_offset = w_tiles + w_bias;
@@ -1035,6 +1040,7 @@ struct htp_mm_ex_i8_layout {
     size_t off_dst[2];       // fp16 output tiles
     size_t off_act_f32;      // the quantizer's rows, over the buffers above
     size_t act_f32_per_thread;
+    uint32_t act_f32_slots;  // as in htp_mm_w8a8_layout
     size_t off_down;         // with LoRAs, over the same buffers: down tiles, their s8 form and z's planes
     size_t down_bytes;
     size_t wt_bias_offset;
@@ -1088,6 +1094,7 @@ static inline void htp_mm_ex_i8_layout_build(struct htp_mm_ex_i8_layout * L, uin
         size_t a, b, c, d;
         end = hex_smax(end, shared + htp_mm_ex_i8_down_bytes(k, mc_pad, 32, &a, &b, &c, &d));
     }
+    L->act_f32_slots = shared + 2 * L->act_f32_per_thread * n_threads <= end ? 2 : 1;
     L->off_down   = shared;
     L->down_bytes = end - shared;
     L->total_bytes = end;

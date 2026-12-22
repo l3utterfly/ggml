@@ -1225,8 +1225,11 @@ static void transfer_output_chunk_fp16_to_fp32_col_chunk(
 ) {
     const size_t tile_row_stride = hmx_ceil_div(total_n_cols, HTP_MM_HMX_TILE_N_COLS) * HTP_MM_HMX_TILE_N_ELMS;
 
-    const HVX_Vector one = hvx_vec_splat_f16(1.0);
-    const HVX_Vector scale = hvx_vec_splat_f32(output_scale);
+    // The widening product takes a scale fp16 holds exactly (the guard's 16, fp8's 256): 11 x 11 bits are exact in f32
+    const float      abs_scale = output_scale < 0.0f ? -output_scale : output_scale;
+    const bool       widen     = abs_scale >= 0x1p-14f && abs_scale <= 65504.0f && (float) (__fp16) output_scale == output_scale;
+    const HVX_Vector one       = hvx_vec_splat_f16(widen ? (__fp16) output_scale : (__fp16) 1.0f);
+    const HVX_Vector scale     = hvx_vec_splat_f32(output_scale);
 
     const size_t limit_c         = hex_smin(c_len, dst_cols);
     const size_t limit_c_aligned = (limit_c & ~31);
@@ -1247,7 +1250,7 @@ static void transfer_output_chunk_fp16_to_fp32_col_chunk(
             HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
 
             HVX_Vector v_out0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
-            if (output_scale != 1.0f) v_out0 = hvx_vec_mul_f32_f32(v_out0, scale);
+            if (!widen) v_out0 = hvx_vec_mul_f32_f32(v_out0, scale);
             if (src2_row_base) {
                 HVX_Vector v_src2_0 = hvx_vmemu(src2_row_base + c + 0);
                 v_out0 = hvx_vec_add_f32_f32(v_out0, v_src2_0);
@@ -1256,7 +1259,7 @@ static void transfer_output_chunk_fp16_to_fp32_col_chunk(
 
             if (r + 1 < n_rows) {
                 HVX_Vector v_out1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
-                if (output_scale != 1.0f) v_out1 = hvx_vec_mul_f32_f32(v_out1, scale);
+                if (!widen) v_out1 = hvx_vec_mul_f32_f32(v_out1, scale);
                 if (src2_row_base) {
                     HVX_Vector v_src2_1 = hvx_vmemu(src2_row_base + c + src2_stride);
                     v_out1 = hvx_vec_add_f32_f32(v_out1, v_src2_1);
@@ -1274,7 +1277,7 @@ static void transfer_output_chunk_fp16_to_fp32_col_chunk(
             HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
 
             HVX_Vector v_out0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
-            if (output_scale != 1.0f) v_out0 = hvx_vec_mul_f32_f32(v_out0, scale);
+            if (!widen) v_out0 = hvx_vec_mul_f32_f32(v_out0, scale);
             if (src2_row_base) {
                 HVX_Vector v_src2_0 = hvx_vmemu(src2_row_base + c + 0);
                 v_out0 = hvx_vec_add_f32_f32(v_out0, v_src2_0);
@@ -1283,7 +1286,7 @@ static void transfer_output_chunk_fp16_to_fp32_col_chunk(
 
             if (r + 1 < n_rows) {
                 HVX_Vector v_out1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
-                if (output_scale != 1.0f) v_out1 = hvx_vec_mul_f32_f32(v_out1, scale);
+                if (!widen) v_out1 = hvx_vec_mul_f32_f32(v_out1, scale);
                 if (src2_row_base) {
                     HVX_Vector v_src2_1 = hvx_vmemu(src2_row_base + c + src2_stride);
                     v_out1 = hvx_vec_add_f32_f32(v_out1, v_src2_1);

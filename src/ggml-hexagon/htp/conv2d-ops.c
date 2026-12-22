@@ -1388,6 +1388,11 @@ int op_conv2d(struct htp_ops_context * octx) {
                                       next_tile.x0, next_tile.y0,
                                       next_tile.tile_w, next_tile.tile_h,
                                       false, kp, &pipeline.prepare);
+            if (kp->ic != kp->ic_padded) {
+                // The padding channels hold an earlier op's bytes; inf or NaN there survives the zero weights.
+                memset(abuf[next_slot], 0, (size_t) pipeline.prepare.x_tiles * pipeline.prepare.halo_h *
+                                           pipeline.prepare.activation_k_tiles * HTP_CONV2D_TILE_BYTES);
+            }
             jobs[next_slot] = conv2d_make_hmx_job(
                 cbuf[next_slot], bbuf[0], abuf[next_slot], scales,
                 kp->n_tiles, &next_tile, kp);

@@ -1440,6 +1440,17 @@ extern "C" {
             struct ggml_tensor  * theta,
             float                 eps);
 
+    // Either of the two above with the output's type chosen: GGML_TYPE_F16 is what attention takes for its keys, so
+    // no cast has to follow (FancyAI c05d8ee). ggml-hexagon only.
+    GGML_API struct ggml_tensor * ggml_qknorm_rope_typed(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * theta,
+            float                 eps,
+            bool                  split_half,
+            enum ggml_type        dst_type);
+
     // group normalize along ne0*ne1*n_groups
     // used in stable-diffusion
     GGML_API struct ggml_tensor * ggml_group_norm(

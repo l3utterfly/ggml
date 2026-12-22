@@ -55,6 +55,11 @@ static inline void fa_i8_layout_build(struct fa_i8_layout * L, uint32_t n_kv, ui
     L->total       = at;
 }
 
+// A worker's scratch holds two buffers of four output rows
+static inline bool fa_i8_dma_output(const struct fa_i8_layout * L, uint32_t dv) {
+    return (size_t) 8 * dv * sizeof(float) <= L->scratch_one;
+}
+
 // the widest wave that fits; 0 when not even one group does
 static inline uint32_t fa_i8_solve(struct fa_i8_layout * L, uint32_t n_kv, uint32_t n_q, uint32_t dk, uint32_t dv,
                                    uint32_t n_threads, size_t vtcm) {

@@ -2323,6 +2323,11 @@ static void transfer_output_chunk_scattered_worker_fn(unsigned int n, unsigned i
     }
 }
 
+// FancyAI (d354e27): the HMX rounds its sums to fp16, so a product past 65504 became inf (Z-Image's refiners reach 138k).
+// It stores 1/16 of the sum and the f32 output takes the 16 back: exact, but for results under 2^-10, which lose low bits.
+#define HTP_MM_HMX_GUARD_BITS 0x2c00  // 1/16 in fp16
+#define HTP_MM_HMX_GUARD_GAIN 16.0f
+
 // --- HMX Dispatchers & Entry Points ---
 
 static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type, bool is_tiled) {
@@ -2855,7 +2860,12 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    // fp8 has its own scale (2^-8), and a scale per channel fills the same registers
+    const bool guard = !direct_f8 && !channel_scales;
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(guard ? HTP_MM_HMX_GUARD_BITS : 0x3c00));  // bias: 0.0 in FP16
+    if (guard) {
+        output_scale *= HTP_MM_HMX_GUARD_GAIN;
+    }
 
     const bool has_bias      = (src2_bytes > 0 && src2_addr != 0);
     float   *vtcm_bias       = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_bias, has_bias);
@@ -3158,7 +3168,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
     void    *vtcm_scratch2   = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_dst[1], pipeline);
     __fp16  *vtcm_scales     = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(HTP_MM_HMX_GUARD_BITS));  // bias: 0.0 in FP16
 
     int m_start = 0;
     int m_rows  = m;
@@ -3287,7 +3297,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                         float *output_chunk = dst_ptr + (mr * dst_stride + nc_prev);
                         int chunk_dst_cols = dst_cols - (int)nc_prev;
                         if (chunk_dst_cols > 0) {
-                            transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, 0, chunk_dst_cols, n_threads, 1.0f);
+                            transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output_bufs[(i - 1) % 2], n_rows, n_cols_prev, dst_stride, 0, chunk_dst_cols, n_threads, HTP_MM_HMX_GUARD_GAIN);
                         }
                     }
                 }
@@ -3298,7 +3308,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                 float *output_chunk = dst_ptr + (mr * dst_stride + nc_last);
                 int chunk_dst_cols = dst_cols - (int)nc_last;
                 if (chunk_dst_cols > 0) {
-                    transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, 0, chunk_dst_cols, n_threads, 1.0f);
+                    transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output_bufs[(n_chunk_cnt - 1) % 2], n_rows, n_cols_last, dst_stride, 0, chunk_dst_cols, n_threads, HTP_MM_HMX_GUARD_GAIN);
                 }
             }
         }
@@ -3377,7 +3387,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
                     float *output_chunk = dst_ptr + (mr * dst_stride + nc);
                     int chunk_dst_cols = dst_cols - (int)nc;
                     if (chunk_dst_cols > 0) {
-                        transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output, n_rows, n_cols, dst_stride, 0, chunk_dst_cols, n_threads, 1.0f);
+                        transfer_output_chunk_threaded(ctx, output_chunk, NULL, vtcm_output, n_rows, n_cols, dst_stride, 0, chunk_dst_cols, n_threads, HTP_MM_HMX_GUARD_GAIN);
                     }
                 }
             }
@@ -3487,7 +3497,7 @@ static int hmx_mm_batched(struct htp_context *ctx, const hmx_mm_batched_params_t
         dma_queue_pop(params->weight_dma);
     }
 
-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));  // scale: 1.0, bias: 0.0 in FP16
+    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(HTP_MM_HMX_GUARD_BITS));  // bias: 0.0 in FP16
 
     FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
             __func__, params->m, params->k, params->n, group_size, params->ne13,
@@ -3586,7 +3596,7 @@ static int hmx_mm_batched(struct htp_context *ctx, const hmx_mm_batched_params_t
                             int chunk_dst_cols = params->dst_cols - (int)nc;
                             if (chunk_dst_cols > 0) {
                                 transfer_output_chunk_threaded(ctx, output, bias_chunk, vtcm_output, (int) n_rows, (int) n_cols,
-                                                               params->dst_stride, params->bias_stride, chunk_dst_cols, n_threads, 1.0f);
+                                                               params->dst_stride, params->bias_stride, chunk_dst_cols, n_threads, HTP_MM_HMX_GUARD_GAIN);
                             }
                         }
                     }

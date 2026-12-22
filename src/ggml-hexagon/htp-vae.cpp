@@ -19,7 +19,7 @@ static bool conv2d_layout(
                                    (uint32_t) op->src[0]->ne[2];
     const uint32_t oc = causal3d ? (uint32_t) (op->src[0]->ne[3] / ic) :
                                    (uint32_t) op->src[0]->ne[3];
-    const uint32_t ic_padded = causal3d ? (ic + 31u) & ~31u : ic;
+    const uint32_t ic_padded = (ic + 31u) & ~31u;
     // nightmare (dit/178): the INT8 HMX where fp16 HMX is wrong
     if (htp_session_i8only(sess)) {
         struct cv_i8_layout L;
@@ -200,7 +200,7 @@ static bool supports_conv2d(const struct ggml_hexagon_session * sess, const stru
         s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1 ||
         (op->op == GGML_OP_CONV_2D_UPSCALE && upscale != 2) ||
         p0 != (kw - 1) / 2 || p1 != (kh - 1) / 2 ||
-        ic % 32 != 0 ||
+        (htp_session_i8only(sess) ? ic % 32 != 0 : (ic < 32 || ic % 16 != 0)) ||
         src->ne[2] != ic || op->ne[2] != oc ||
         op->ne[0] != src->ne[0] * upscale ||
         op->ne[1] != src->ne[1] * upscale) {
@@ -218,7 +218,8 @@ static bool supports_conv2d(const struct ggml_hexagon_session * sess, const stru
         return false;
     }
 
-    return conv2d_layout(sess, op, params);
+    return conv2d_layout(sess, op, params) &&
+           (htp_session_i8only(sess) || ic % params->activation_group_channels == 0);
 }
 
 static bool supports_conv3d_causal(

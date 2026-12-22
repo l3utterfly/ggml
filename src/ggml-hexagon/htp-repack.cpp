@@ -1635,7 +1635,7 @@ static size_t htp_conv2d_element(const ggml_tensor * t, size_t element) {
     const size_t spatial = element % area;
     const size_t channel = (element / area) % ic;
     const size_t out = element / (area * ic);
-    const size_t tile = ((out / 32) * area + spatial) * (ic / 32) + channel / 32;
+    const size_t tile = ((out / 32) * area + spatial) * ((ic + 31) / 32) + channel / 32;
     return tile * 1024 + ((out % 32) / 2) * 64 + (channel % 32) * 2 + (out & 1);
 }
 
@@ -1646,16 +1646,19 @@ void htp_set_conv2d_weight(ggml_tensor * t, const void * data, size_t offset, si
         // Full uploads use the HMX tile traversal; the final output tile may be partial.
         const size_t ic = t->ne[2];
         const size_t oc = t->ne[3];
+        const size_t icb = (ic + 31) / 32;
         const size_t area = t->ne[0] * t->ne[1];
         auto * dst = static_cast<ggml_fp16_t *>(t->data);
         const auto * src = static_cast<const ggml_fp16_t *>(data);
-        if (oc % 32) {
+        if (ic % 32) {
+            memset(dst, 0, htp_conv2d_weight_size(t));
+        } else if (oc % 32) {
             const size_t block = (oc / 32) * 32 * area * ic;
             memset(dst + block, 0, 32 * area * ic * sizeof(*dst));
         }
         for (size_t o = 0; o < oc; ++o) {
             for (size_t s = 0; s < area; ++s) {
-                const size_t base = ((o / 32) * area + s) * (ic / 32) * 1024 + (o % 32) / 2 * 64 + (o & 1);
+                const size_t base = ((o / 32) * area + s) * icb * 1024 + (o % 32) / 2 * 64 + (o & 1);
                 for (size_t c = 0; c < ic; ++c) {
                     dst[base + (c / 32) * 1024 + (c % 32) * 2] = src[(o * ic + c) * area + s];
                 }

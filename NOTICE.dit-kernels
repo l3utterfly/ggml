@@ -27,3 +27,15 @@ Patch 067 incorporates the Mali and older-driver work from Fancy AI
 (Apache-2.0), https://github.com/Mr-J-369/Fancy-Ai .
 Patch 081 incorporates happyyzy's QKV preprocessing changes (MIT),
 https://github.com/ggml-org/llama.cpp/pull/28446 .
+
+Kernel changes adapted from FancyAI's ggml fork
+Copyright (c) 2026 Mr-J-369
+
+https://github.com/Mr-J-369/fancyai-ggml at 4880822bf62c42a77f2d75e345a0f53a6f852e9c
+
+Adapted the double-buffered W8A8 activation DMA, the vectorized INT8
+attention softmax and its DMA output (d6438b2), the fp16 overflow guard
+(d354e27), Q2_K on the INT8 HMX and fp16 QKNorm-RoPE output (c05d8ee),
+convolutions with 16-aligned input channels (4880822) and the graph
+allocator's check for a missing buffer (464a455). The Layla maintainer
+reports the author's permission to use the code in Layla.

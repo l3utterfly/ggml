@@ -22,7 +22,7 @@ static bool htp_supports_qknorm_rope(const struct ggml_tensor * op) {
     const struct ggml_tensor * theta  = op->src[2];
     if (!src || !weight || !theta ||
         src->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
-        theta->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        theta->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16)) {
         return false;
     }
 
@@ -1033,7 +1033,7 @@ static void htp_kparams_solve_hvx_mm(
 }
 
 // nightmare dit/115: a MUL_MAT the INT8 HMX kernel takes, by shape and type alone: a flat 2D product of an F32
-// activation with a Q4_0 / Q8_0 / F8_E4M3 weight (tiled at upload), K a multiple of 64, N of 32, rows 128-aligned.
+// activation with a Q4_0 / Q8_0 / F8_E4M3 / MXFP4 / Q2_K weight (tiled at upload), K a multiple of 64, N of 32, rows 128-aligned.
 static bool htp_w8a8_shape_ok(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
     if (!src0 || !src1 || src1->type != GGML_TYPE_F32) {
         return false;
@@ -1081,7 +1081,7 @@ static bool htp_solve_w8a8_mm(
     }
     // The self-test checks the matrix unit, not the rotation (HVX only): FWHT off there. Its uniform random weights
     // are the rotation's worst case (full-scale blocks saturate int8 after FWHT-32): rel-err 0.05 against 0.015 off.
-    const bool fwht = !htp_hmx_probe &&
+    const bool fwht = !htp_hmx_probe && wtype != GGML_TYPE_Q2_K &&
                       (opt_w8a8_fwht >= 2 ||
                        (opt_w8a8_fwht == 1 && (wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3)));
 

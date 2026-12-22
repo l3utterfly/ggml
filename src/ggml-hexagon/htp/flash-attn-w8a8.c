@@ -167,6 +167,7 @@ typedef struct {
 } __attribute__((aligned(128))) fa_i8_meta;
 
 typedef struct {
+    struct htp_context * ctx;
     uint8_t *           vtcm;
     struct fa_i8_layout L;
     uint32_t            n_kv, n_q, dk, dv, n_groups, n_threads;
@@ -373,6 +374,30 @@ static inline __attribute__((always_inline)) HVX_Vector fa_i8_exp2(HVX_Vector s,
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(n, Q6_Vh_vsplat_R(15)), Q6_V_vzero(), Q6_Vh_vlsr_VhVh(Q6_Vh_vasl_VhR(g, 1), n));
 }
 
+// FancyAI (d6438b2): the largest halfword of each 32-lane half, in all lanes of its half
+static inline __attribute__((always_inline)) HVX_Vector fa_i8_max32_pair(HVX_Vector v, HVX_VectorPred q_lo64) {
+    HVX_Vector sw = Q6_V_vror_VR(v, 64);
+    HVX_Vector a  = Q6_V_vmux_QVV(q_lo64, v, sw);  // the low half twice
+    HVX_Vector b  = Q6_V_vmux_QVV(q_lo64, sw, v);  // the high half twice
+    for (int s = 2; s < 64; s *= 2) {
+        a = Q6_Vh_vmax_VhVh(a, Q6_V_vror_VR(a, s));
+        b = Q6_Vh_vmax_VhVh(b, Q6_V_vror_VR(b, s));
+    }
+    return Q6_V_vmux_QVV(q_lo64, a, b);
+}
+
+// the sum of each group of 8 words, in the group's first lane
+static inline __attribute__((always_inline)) HVX_Vector fa_i8_sum8_u32(HVX_Vector v) {
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 4));
+    v = Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 8));
+    return Q6_Vw_vadd_VwVw(v, Q6_V_vror_VR(v, 16));
+}
+
+static inline int fa_i8_q15(float f) {
+    f += 0.5f;
+    return (int16_t) (f < 32767.0f ? f : 32767.0f);
+}
+
 // 64 query rows: the scores' two byte planes become the probabilities' two byte planes, in place
 static void fa_i8_softmax_group(fa_i8_state * s, uint32_t wave, uint32_t g, HVX_Vector * row) {
     const uint32_t grp = wave * s->L.waves + g;
@@ -404,21 +429,17 @@ static void fa_i8_softmax_group(fa_i8_state * s, uint32_t wave, uint32_t g, HVX_
     const HVX_Vector     v_min  = Q6_Vh_vsplat_R(-32768);
     const HVX_Vector     v_80   = Q6_Vb_vsplat_R(0x80);
     const HVX_Vector     v_low  = Q6_Vh_vsplat_R(-(16 << e));
+    const HVX_VectorPred q_lo64 = Q6_Q_vsetq_R(64);
+    const float          to_q15 = s->dw_max * (float) (1 << e) * 32768.0f;
     uint32_t             top_hi = 1;
     uint32_t             top_lo = 1;
 
     for (uint32_t r = 0; r < n; r += 4) {
         const uint32_t rg = r / 4;
-        int16_t        aq[2][64] __attribute__((aligned(128)));
-        for (uint32_t i = 0; i < 4; ++i) {
-            float f = m->dq[r + i] * s->dw_max * (float) (1 << e) * 32768.0f + 0.5f;
-            f       = f < 32767.0f ? f : 32767.0f;
-            for (uint32_t c = 0; c < 32; ++c) {
-                aq[i / 2][(i % 2) * 32 + c] = (int16_t) f;
-            }
-        }
-        const HVX_Vector a01 = *(HVX_Vector *) aq[0];
-        const HVX_Vector a23 = *(HVX_Vector *) aq[1];
+        const HVX_Vector a01 = Q6_V_vmux_QVV(q_lo64, Q6_Vh_vsplat_R(fa_i8_q15(m->dq[r + 0] * to_q15)),
+                                             Q6_Vh_vsplat_R(fa_i8_q15(m->dq[r + 1] * to_q15)));
+        const HVX_Vector a23 = Q6_V_vmux_QVV(q_lo64, Q6_Vh_vsplat_R(fa_i8_q15(m->dq[r + 2] * to_q15)),
+                                             Q6_Vh_vsplat_R(fa_i8_q15(m->dq[r + 3] * to_q15)));
         HVX_Vector       m01 = v_min;
         HVX_Vector       m23 = v_min;
         for (uint32_t t = 0; t < n_ct; ++t) {
@@ -436,21 +457,13 @@ static void fa_i8_softmax_group(fa_i8_state * s, uint32_t wave, uint32_t g, HVX_
             m01            = Q6_Vh_vmax_VhVh(m01, s01);
             m23            = Q6_Vh_vmax_VhVh(m23, s23);
         }
+        m01 = fa_i8_max32_pair(m01, q_lo64);
+        m23 = fa_i8_max32_pair(m23, q_lo64);
         int16_t mx[2][64] __attribute__((aligned(128)));
-        *(HVX_Vector *) mx[0] = m01;
-        *(HVX_Vector *) mx[1] = m23;
-        for (uint32_t i = 0; i < 4; ++i) {
-            int16_t * p = mx[i / 2] + (i % 2) * 32;
-            int16_t   b = p[0];
-            for (uint32_t c = 1; c < 32; ++c) {
-                b = p[c] > b ? p[c] : b;
-            }
-            for (uint32_t c = 0; c < 32; ++c) {
-                p[c] = b;
-            }
+        if (s->lz) {  // keys in parts need the rows' maxima below
+            *(HVX_Vector *) mx[0] = m01;
+            *(HVX_Vector *) mx[1] = m23;
         }
-        m01 = *(HVX_Vector *) mx[0];
-        m23 = *(HVX_Vector *) mx[1];
 
         HVX_Vector sum_hi = Q6_V_vzero();
         HVX_Vector sum_lo = Q6_V_vzero();
@@ -466,15 +479,11 @@ static void fa_i8_softmax_group(fa_i8_state * s, uint32_t wave, uint32_t g, HVX_
         }
         uint32_t sh[32] __attribute__((aligned(128)));
         uint32_t sl[32] __attribute__((aligned(128)));
-        *(HVX_Vector *) sh = sum_hi;
-        *(HVX_Vector *) sl = sum_lo;
+        *(HVX_Vector *) sh = fa_i8_sum8_u32(sum_hi);
+        *(HVX_Vector *) sl = fa_i8_sum8_u32(sum_lo);
         for (uint32_t i = 0; i < 4; ++i) {
-            uint32_t a = 0;
-            uint32_t b = 0;
-            for (uint32_t c = 0; c < 8; ++c) {
-                a += sh[i * 8 + c];
-                b += sl[i * 8 + c];
-            }
+            const uint32_t a = sh[i * 8];
+            const uint32_t b = sl[i * 8];
             if (r + i < n) {  // not the padding after the last query
                 top_hi = a > top_hi ? a : top_hi;
                 top_lo = b > top_lo ? b : top_lo;
@@ -491,7 +500,7 @@ static void fa_i8_softmax_group(fa_i8_state * s, uint32_t wave, uint32_t g, HVX_
     m->f_lo           = fa_i8_bank(bank + 4, (uint64_t) top_lo * 127);
 }
 
-static void fa_i8_output_group(fa_i8_state * s, uint32_t wave, uint32_t g) {
+static void fa_i8_output_group(fa_i8_state * s, uint32_t wave, uint32_t g, uint32_t ith, uint8_t * scratch) {
     const uint32_t grp = wave * s->L.waves + g;
     if (grp >= s->n_groups) {
         return;
@@ -516,6 +525,46 @@ static void fa_i8_output_group(fa_i8_state * s, uint32_t wave, uint32_t g) {
             s->lz[r0 + r]   = top + FA_I8_LOG2E * logf(sum);
         }
     }
+#ifndef FA_I8_SIM
+    // FancyAI (d6438b2): four rows at a time in VTCM, then one 2D DMA. Keys in parts blend with the output so far, so they stay below.
+    // DMA writes past the cache: main.c retires the output's dirty lines before this op.
+    const size_t row_bytes = (size_t) s->dv * sizeof(float);
+    if (!s->lz && fa_i8_dma_output(&s->L, s->dv)) {
+        dma_queue * dma  = s->ctx->dma[ith];
+        uint32_t    slot = 0;
+        for (uint32_t r = 0; r < n; r += 4) {
+            const uint32_t valid = hex_smin(4, n - r);
+            uint8_t *      cur   = scratch + slot * 4 * row_bytes;
+            if (r >= 8) {
+                dma_queue_pop(dma);  // this buffer's last rows are out
+            }
+            for (uint32_t c = 0; c < nc; ++c) {
+                HVX_VectorPair w[2];
+                for (uint32_t pl = 0; pl < 2; ++pl) {
+                    const uint8_t * t = o + (size_t) ((pl * nc + c) * 2) * FA_I8_TILE;
+                    w[pl] = Q6_W_vshuff_VVR(Q6_V_vxor_VV(((const HVX_Vector *) t)[r / 4], v_80),
+                                            ((const HVX_Vector *) (t + FA_I8_TILE))[r / 4], -1);
+                }
+                for (uint32_t i = 0; i < valid; ++i) {
+                    HVX_VectorPair a  = Q6_Ww_vunpack_Vh(i & 2 ? Q6_V_hi_W(w[0]) : Q6_V_lo_W(w[0]));
+                    HVX_VectorPair b  = Q6_Ww_vunpack_Vh(i & 2 ? Q6_V_hi_W(w[1]) : Q6_V_lo_W(w[1]));
+                    HVX_Vector     va = Q6_Vsf_equals_Vw(i & 1 ? Q6_V_hi_W(a) : Q6_V_lo_W(a));
+                    HVX_Vector     vb = Q6_Vsf_equals_Vw(i & 1 ? Q6_V_hi_W(b) : Q6_V_lo_W(b));
+                    HVX_Vector     y  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(va, f_hi), hvx_vec_mul_f32_f32(vb, f_lo));
+                    y = hvx_vec_mul_f32_f32(y, hvx_vec_mul_f32_f32(dv[c], hvx_vec_splat_f32(m->inv_sum[r + i])));
+                    ((HVX_Vector *) (cur + (size_t) i * row_bytes))[c] = y;
+                }
+            }
+            dma_queue_push(dma, dma_make_data(s->dst + (size_t) (r0 + r) * s->dst_nb2, cur), s->dst_nb2, row_bytes, row_bytes, valid);
+            slot ^= 1;
+        }
+        dma_queue_flush(dma);
+        return;
+    }
+#else
+    (void) ith;
+    (void) scratch;
+#endif
     for (uint32_t c = 0; c < nc; ++c) {
         for (uint32_t r = 0; r < n; r += 4) {
             HVX_VectorPair w[2];
@@ -636,7 +685,7 @@ static void fa_i8_worker(unsigned int nth, unsigned int ith, void * data) {
             fa_i8_softmax_group(s, (uint32_t) s->wave, i, scratch);
         } else if (i < 2 * W) {
             if (s->wave >= 2) {
-                fa_i8_output_group(s, (uint32_t) s->wave - 2, i - W);
+                fa_i8_output_group(s, (uint32_t) s->wave - 2, i - W, ith, (uint8_t *) scratch);
             }
         } else {
             fa_i8_query_group(s, (uint32_t) s->wave + 2, i - 2 * W);
@@ -780,6 +829,7 @@ int hmx_flash_attn_w8a8(struct htp_ops_context * octx) {
     struct htp_context *                ctx = octx->ctx;
     fa_i8_state                         s;
     memset(&s, 0, sizeof(s));
+    s.ctx       = ctx;
     s.vtcm      = (uint8_t *) ctx->vtcm_base;
     s.n_threads = octx->n_threads;
     s.n_kv      = k->ne[1];

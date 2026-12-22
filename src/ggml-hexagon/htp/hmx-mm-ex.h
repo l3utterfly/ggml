@@ -1017,7 +1017,7 @@ static int hmx_mm_ex_2d(struct htp_ops_context * octx, const struct htp_mm_kerne
         };
         if (i8) {
             nm_w8a8_ex_quantize(ctx, n_threads, (const float *) (uintptr_t) act_params.act_dma_addr, x_stride, n_rows, k, base + I.off_act, (float *) (base + I.off_act_scales),
-                                base + I.off_act_f32, I.act_f32_per_thread, fwht);
+                                base + I.off_act_f32, I.act_f32_per_thread, I.act_f32_slots, fwht);
         }
         else {
             transfer_activation_chunk_threaded(&act_params);

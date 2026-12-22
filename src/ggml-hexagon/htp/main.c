@@ -34,6 +34,7 @@
 #include "work-queue.h"
 #include "hex-profile.h"
 #include "allreduce-ops.h"
+#include "flash-attn-ops.h"
 #include "htp-fence.h"
 
 #define HMX_QUEUE_CAPACITY     128
@@ -1358,6 +1359,9 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
 
     const bool norm_or_modulation = octx->op == HTP_OP_GROUP_NORM || octx->op == HTP_OP_RMS_NORM_MUL_SILU ||
                                     octx->op == HTP_OP_MODULATE || octx->op == HTP_OP_GATED_RESIDUAL;
+    // INT8 attention with whole keys writes its output by DMA (flash-attn-w8a8.c)
+    const struct htp_fa_kernel_params * fa = (const struct htp_fa_kernel_params *) octx->kernel_params;
+    const bool dma_attention = octx->op == HTP_OP_FLASH_ATTN_EXT && fa->kernel_type == HTP_FA_KERNEL_HMX_W8A8 && fa->n_kv_blocks <= 1;
     const bool leader_only = octx->ctx->mdev.count > 1 &&
                              (norm_or_modulation || octx->op == HTP_OP_CONV_2D || octx->op == HTP_OP_QKNORM_ROPE ||
                               octx->op == HTP_OP_QKNORM_ROPE_HALF);
@@ -1369,7 +1373,8 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
             qurt_mem_cache_clean((qurt_addr_t) dst->data, dst->size, QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE) != QURT_EOK) {
             htp_ops_context_set_status(octx, HTP_STATUS_INTERNAL_ERR);
         }
-    } else if (norm_or_modulation || octx->op == HTP_OP_CPY || octx->op == HTP_OP_CPY_FENCE || octx->op == HTP_OP_CONCAT) {
+    } else if (norm_or_modulation || octx->op == HTP_OP_CPY || octx->op == HTP_OP_CPY_FENCE || octx->op == HTP_OP_CONCAT ||
+               dma_attention) {
         // DMA bypasses L2. Retire dirty lines before they can overwrite DMA output.
         htp_dcache_flush_dirty_tensors(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
     }

@@ -12,7 +12,8 @@ struct qknorm_rope_context {
     dma_addr_t src;
     const float * weight;
     dma_addr_t theta;
-    float * dst;
+    uint8_t * dst;
+    bool dst_f16;
     uint32_t head_dim;
     uint32_t n_heads;
     uint32_t n_tokens;
@@ -27,8 +28,8 @@ struct qknorm_rope_context {
 
 #include "qknorm-rope.h"
 
-static inline void qknorm_rope_apply_interleaved(float * restrict dst, const float * restrict src,
-                                                  const float * restrict theta, uint32_t head_dim) {
+static inline __attribute__((always_inline)) void qknorm_rope_apply_interleaved(void * restrict dst, const float * restrict src,
+                                                  const float * restrict theta, uint32_t head_dim, bool f16) {
     const HVX_Vector * vx = (const HVX_Vector *) src;
     const HVX_Vector * vt = (const HVX_Vector *) theta;
     HVX_Vector * vo = (HVX_Vector *) dst;
@@ -49,8 +50,7 @@ static inline void qknorm_rope_apply_interleaved(float * restrict dst, const flo
         const HVX_Vector odd = Q6_Vqf32_vadd_Vqf32Vqf32(x0_s, x1_c);
         const HVX_VectorPair out = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(odd), Q6_Vsf_equals_Vqf32(even), -4);
 
-        *vo++ = Q6_V_lo_W(out);
-        *vo++ = Q6_V_hi_W(out);
+        vo = qknorm_rope_store(vo, out, f16);
     }
 }
 
@@ -104,13 +104,22 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
                         dma_sync_read(c->ctx->dma[i], scratch, addr, c->head_dim * sizeof(float));
                         src = scratch;
                     }
-                    float * dst = c->dst + (((size_t) batch * c->n_heads + head) * c->n_tokens + token) * c->head_dim;
+                    uint8_t * dst = c->dst + (((size_t) batch * c->n_heads + head) * c->n_tokens + token) * c->head_dim *
+                                             (c->dst_f16 ? sizeof(__fp16) : sizeof(float));
                     hvx_fast_rms_norm_mul_f32((const uint8_t *) src, (const uint8_t *) c->weight,
                                                (uint8_t *) normalized, c->head_dim, c->epsilon, 0.0f);
+                    // constant arguments: each call is its own loop, without the output type's test inside
+                    const float * packed = theta_packed[token - block];
                     if (c->split_half) {
-                        qknorm_rope_apply_split_half(dst, normalized, theta_packed[token - block], c->head_dim);
+                        if (c->dst_f16) {
+                            qknorm_rope_apply_split_half(dst, normalized, packed, c->head_dim, true);
+                        } else {
+                            qknorm_rope_apply_split_half(dst, normalized, packed, c->head_dim, false);
+                        }
+                    } else if (c->dst_f16) {
+                        qknorm_rope_apply_interleaved(dst, normalized, packed, c->head_dim, true);
                     } else {
-                        qknorm_rope_apply_interleaved(dst, normalized, theta_packed[token - block], c->head_dim);
+                        qknorm_rope_apply_interleaved(dst, normalized, packed, c->head_dim, false);
                     }
                 }
             }
@@ -127,7 +136,7 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
     const struct htp_tensor * dst = octx->dst;
 
     if (!src || !weight || !theta || !dst || src->type != HTP_TYPE_F32 || weight->type != HTP_TYPE_F32 ||
-        theta->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+        theta->type != HTP_TYPE_F32 || (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16)) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
@@ -160,7 +169,8 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
         .src = src->data,
         .weight = (const float *) octx->ctx->vtcm_base,
         .theta = theta->data,
-        .dst = (float *) dst->data,
+        .dst = (uint8_t *) dst->data,
+        .dst_f16 = dst->type == HTP_TYPE_F16,
         .head_dim = head_dim,
         .n_heads = n_heads,
         .n_tokens = n_tokens,
