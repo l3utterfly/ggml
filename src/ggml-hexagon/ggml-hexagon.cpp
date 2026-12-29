@@ -2218,10 +2218,18 @@ bool ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
     };
 
     for (auto t : node.get_inputs()) {
-        if (!map_tensor(t)) return false;
+        if (!map_tensor(t)) {
+            GGML_LOG_ERROR("ggml-hex: %s cannot map an input of %s '%s'\n", c_name(),
+                           node.node ? ggml_op_name(node.node->op) : "?", node.node ? node.node->name : "?");
+            return false;
+        }
     }
     for (auto t : node.get_outputs()) {
-        if (!map_tensor(t)) return false;
+        if (!map_tensor(t)) {
+            GGML_LOG_ERROR("ggml-hex: %s cannot map an output of %s '%s'\n", c_name(),
+                           node.node ? ggml_op_name(node.node->op) : "?", node.node ? node.node->name : "?");
+            return false;
+        }
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
@@ -2348,6 +2356,16 @@ void ggml_hexagon_session::enqueue_allreduce(
 
 ggml_hexagon_shared_buffer * ggml_hexagon_session::mmap_tensor(const ggml_tensor * t) {
     if (!t) return nullptr;
+
+    // Only a Hexagon buffer has a shared buffer behind it. A tensor that reaches an op from another
+    // backend's buffer (or from none) fails the op by name; read as a shared buffer, that memory
+    // sends the mapping through a wild pointer.
+    if (!t->buffer || t->buffer->iface.free_buffer != ggml_backend_hexagon_buffer_free_buffer) {
+        GGML_LOG_ERROR("ggml-hex: %s tensor '%s' (%s, %s) is not in a Hexagon buffer: %s\n", c_name(), t->name,
+                       ggml_op_name(t->op), ggml_type_name(t->type),
+                       t->buffer ? ggml_backend_buffer_name(t->buffer) : "no buffer");
+        return nullptr;
+    }
 
     auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
     if (!sbuf->mapped) {
